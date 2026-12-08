@@ -76,7 +76,22 @@ pub struct Connection {
     pub home: PathBuf,
 }
 
+/// Connexion SSH avec SFTP (navigation et transferts).
 pub fn connect(params: &ConnectParams, cache: &AuthCache, prompter: &dyn Prompter) -> Result<Connection> {
+    let sess = connect_session(params, cache, prompter)?;
+    prompter.status("Ouverture du canal SFTP…");
+    let sftp = sess.sftp().map_err(|e| {
+        anyhow!(
+            "Impossible d'ouvrir le sous-système SFTP ({}). Le serveur l'a-t-il activé (Subsystem sftp) ?",
+            describe(&e)
+        )
+    })?;
+    let home = sftp.realpath(Path::new(".")).unwrap_or_else(|_| PathBuf::from("/"));
+    Ok(Connection { session: sess, sftp, home })
+}
+
+/// Connexion SSH authentifiée, sans SFTP (tunnels, terminal…).
+pub fn connect_session(params: &ConnectParams, cache: &AuthCache, prompter: &dyn Prompter) -> Result<Session> {
     let prof = &params.profile;
     let host = prof.host.trim();
     if host.is_empty() {
@@ -129,15 +144,7 @@ pub fn connect(params: &ConnectParams, cache: &AuthCache, prompter: &dyn Prompte
 
     sess.set_keepalive(true, 30);
     sess.set_timeout(params.op_timeout.as_millis().min(u32::MAX as u128) as u32);
-    prompter.status("Ouverture du canal SFTP…");
-    let sftp = sess.sftp().map_err(|e| {
-        anyhow!(
-            "Impossible d'ouvrir le sous-système SFTP ({}). Le serveur l'a-t-il activé (Subsystem sftp) ?",
-            describe(&e)
-        )
-    })?;
-    let home = sftp.realpath(Path::new(".")).unwrap_or_else(|_| PathBuf::from("/"));
-    Ok(Connection { session: sess, sftp, home })
+    Ok(sess)
 }
 
 fn verify_host_key(

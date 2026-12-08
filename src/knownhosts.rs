@@ -10,7 +10,7 @@
 //! des lignes.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use base64::Engine;
@@ -271,12 +271,6 @@ pub fn hostkey_preferences(known_types: &[String]) -> String {
     prefs.join(",")
 }
 
-fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; n];
-    fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
 /// Ajoute une ligne au fichier `known_hosts` (créé au besoin, avec son dossier
 /// en 0700). L'entrée est hachée si `hashed` est vrai.
 pub fn append_known_host(path: &Path, host: &str, port: u16, key: &[u8], hashed: bool) -> io::Result<()> {
@@ -284,7 +278,7 @@ pub fn append_known_host(path: &Path, host: &str, port: u16, key: &[u8], hashed:
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "clé d'hôte illisible"))?;
     let spec = host_spec(host, port);
     let host_field = if hashed {
-        let salt = random_bytes(20)?;
+        let salt = crate::sys::random_bytes(20)?;
         let hash = hmac_sha1(&salt, spec.as_bytes());
         format!("|1|{}|{}", B64.encode(&salt), B64.encode(&hash))
     } else {
@@ -293,20 +287,14 @@ pub fn append_known_host(path: &Path, host: &str, port: u16, key: &[u8], hashed:
     if let Some(dir) = path.parent()
         && !dir.exists()
     {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        crate::sys::create_private_dir(dir, true)?;
     }
     // Garantit qu'on commence sur une nouvelle ligne.
     let needs_newline = match fs::read(path) {
         Ok(bytes) => !bytes.is_empty() && !bytes.ends_with(b"\n"),
         Err(_) => false,
     };
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut f = crate::sys::private_file().create(true).append(true).open(path)?;
     let mut line = String::new();
     if needs_newline {
         line.push('\n');

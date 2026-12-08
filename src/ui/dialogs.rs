@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, Id, Key, RichText, TextEdit, Ui};
 
-use crate::config::{AuthMethod, ServerProfile, local_username};
+use crate::config::{AuthMethod, ServerProfile, Settings, local_username};
 use crate::fsentry::{self, FileEntry};
 use crate::prompt::{ConflictChoice, HostKeyDecision, PromptKind, PromptReply};
+use crate::tunnel::{TunnelKind, TunnelSpec};
 
 use super::pane::Side;
 use super::tab::SessionTab;
@@ -32,8 +33,176 @@ impl ServerForm {
     }
 }
 
+/// Formulaire d'un tunnel SSH.
+pub struct TunnelForm {
+    pub spec: TunnelSpec,
+    pub is_new: bool,
+    pub listen_port: String,
+    pub dest_port: String,
+    /// Serveurs proposés : (identifiant, nom).
+    pub servers: Vec<(u64, String)>,
+    pub error: Option<String>,
+}
+
+impl TunnelForm {
+    pub fn new(spec: TunnelSpec, is_new: bool, servers: Vec<(u64, String)>) -> Self {
+        let port = |p: u16| if p == 0 && is_new { String::new() } else { p.to_string() };
+        Self { listen_port: port(spec.listen_port), dest_port: port(spec.dest_port), spec, is_new, servers, error: None }
+    }
+
+    /// Tunnel décrit par le formulaire, ou l'erreur à afficher.
+    fn validated(&self) -> Result<TunnelSpec, &'static str> {
+        let mut s = self.spec.clone();
+        s.name = s.name.trim().to_string();
+        s.listen_host = s.listen_host.trim().to_string();
+        s.dest_host = s.dest_host.trim().to_string();
+        if s.name.is_empty() {
+            return Err("Donnez un nom au tunnel.");
+        }
+        if !self.servers.iter().any(|(id, _)| *id == s.server_id) {
+            return Err("Choisissez le serveur SSH.");
+        }
+        if s.listen_host.is_empty() {
+            return Err("Adresse d'écoute manquante (127.0.0.1 en général).");
+        }
+        s.listen_port = self.listen_port.trim().parse().map_err(|_| "Port d'écoute : nombre entre 0 et 65535.")?;
+        if s.kind != TunnelKind::Dynamic {
+            if s.dest_host.is_empty() {
+                return Err("Hôte de destination manquant.");
+            }
+            s.dest_port = match self.dest_port.trim().parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => return Err("Port de destination : nombre entre 1 et 65535."),
+            };
+        }
+        Ok(s)
+    }
+}
+
+fn tunnel_form(ui: &mut Ui, f: &mut TunnelForm) -> DialogResult {
+    ui.heading(if f.is_new { "Nouveau tunnel SSH" } else { "Modifier le tunnel SSH" });
+    ui.add_space(6.0);
+    egui::Grid::new("tunnel-form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+        ui.label("Nom");
+        ui.add(TextEdit::singleline(&mut f.spec.name).hint_text("ex. : base de données de prod").desired_width(320.0));
+        ui.end_row();
+
+        ui.label("Type");
+        ui.vertical(|ui| {
+            for k in TunnelKind::ALL {
+                ui.radio_value(&mut f.spec.kind, k, k.label());
+            }
+        });
+        ui.end_row();
+
+        ui.label("Serveur SSH");
+        let current = f
+            .servers
+            .iter()
+            .find(|(id, _)| *id == f.spec.server_id)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| "— choisir —".into());
+        egui::ComboBox::from_id_salt("tunnel-server").selected_text(current).width(320.0).show_ui(ui, |ui| {
+            for (id, name) in &f.servers {
+                ui.selectable_value(&mut f.spec.server_id, *id, name);
+            }
+        });
+        ui.end_row();
+
+        ui.label(if f.spec.kind == TunnelKind::Remote { "Écoute sur le serveur" } else { "Écoute sur cette machine" });
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut f.spec.listen_host).desired_width(180.0));
+            ui.label(":");
+            ui.add(TextEdit::singleline(&mut f.listen_port).hint_text("port").desired_width(70.0))
+                .on_hover_text("0 : port libre choisi au démarrage");
+        });
+        ui.end_row();
+
+        if f.spec.kind != TunnelKind::Dynamic {
+            ui.label(if f.spec.kind == TunnelKind::Local {
+                "Destination (vue du serveur)"
+            } else {
+                "Destination (vue de cette machine)"
+            });
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut f.spec.dest_host).desired_width(180.0));
+                ui.label(":");
+                ui.add(TextEdit::singleline(&mut f.dest_port).hint_text("port").desired_width(70.0));
+            });
+            ui.end_row();
+        }
+
+        ui.label("");
+        ui.checkbox(&mut f.spec.autostart, "Démarrer au lancement d'Oxyterm");
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    let help = match f.spec.kind {
+        TunnelKind::Local => {
+            "Les connexions reçues sur l'adresse d'écoute sont transmises, par le serveur, à la destination. \
+             Exemple : écouter sur 127.0.0.1:5433 vers localhost:5432 donne accès à la base PostgreSQL du serveur."
+        }
+        TunnelKind::Remote => {
+            "Le serveur ouvre le port d'écoute ; les connexions qu'il y reçoit arrivent, par ce tunnel, \
+             sur la destination vue depuis cette machine. Exemple : montrer au serveur un service local."
+        }
+        TunnelKind::Dynamic => {
+            "Proxy SOCKS 4/5 : réglez le navigateur ou les outils sur l'adresse d'écoute ; chaque connexion \
+             sort du serveur vers la destination demandée."
+        }
+    };
+    ui.label(RichText::new(help).small().weak());
+    if f.spec.listens_publicly() {
+        let warn = match f.spec.kind {
+            TunnelKind::Remote => {
+                "⚠ Le serveur n'écoute sur une autre adresse que localhost que si sa configuration \
+                 (GatewayPorts) l'autorise ; par défaut, il reste limité à lui-même."
+            }
+            TunnelKind::Dynamic => {
+                "⚠ Adresse réseau : d'autres machines pourront utiliser ce proxy, sans authentification, \
+                 et sortir par le serveur."
+            }
+            TunnelKind::Local => "⚠ Adresse réseau : d'autres machines pourront passer par ce tunnel.",
+        };
+        ui.colored_label(ui.visuals().warn_fg_color, warn);
+    }
+    if let Some(err) = &f.error {
+        ui.colored_label(ui.visuals().error_fg_color, err);
+    }
+    ui.add_space(8.0);
+    let mut r = DialogResult::Keep;
+    ui.horizontal(|ui| {
+        let save = ui.button("Enregistrer").clicked();
+        let start = ui.button("Enregistrer et démarrer").clicked();
+        if save || start {
+            match f.validated() {
+                Ok(spec) => r = DialogResult::SaveTunnel { spec, start },
+                Err(e) => f.error = Some(e.into()),
+            }
+        }
+        if ui.button("Annuler").clicked() {
+            r = DialogResult::Close;
+        }
+    });
+    r
+}
+
+/// Formulaire des préférences.
+pub struct PrefsForm {
+    pub editor: String,
+    pub timeout: String,
+    pub error: Option<String>,
+}
+
+impl PrefsForm {
+    pub fn new(settings: &Settings) -> Self {
+        Self { editor: settings.editor.clone(), timeout: settings.connect_timeout_secs.to_string(), error: None }
+    }
+}
+
 pub enum Dialog {
     EditServer(Box<ServerForm>),
+    Preferences(Box<PrefsForm>),
     DeleteServer { id: u64, name: String },
     NewFolder { tab: u64, side: Side, name: String, fresh: bool },
     Rename { tab: u64, side: Side, from: PathBuf, name: String, fresh: bool },
@@ -41,6 +210,8 @@ pub enum Dialog {
     Delete { tab: u64, side: Side, entries: Vec<FileEntry>, place: String },
     Chmod { tab: u64, side: Side, path: PathBuf, mode: u32, octal: String },
     ConfirmQuit { transfers: usize },
+    Tunnel(Box<TunnelForm>),
+    DeleteTunnel { id: u64, name: String },
     About,
 }
 
@@ -48,11 +219,14 @@ pub enum DialogResult {
     Keep,
     Close,
     SaveServer { profile: ServerProfile, connect: bool },
+    SavePreferences { editor: String, timeout: u64 },
     DeleteServer(u64),
     Mkdir { tab: u64, side: Side, path: PathBuf },
     Rename { tab: u64, side: Side, from: PathBuf, to: PathBuf },
     Delete { tab: u64, side: Side, paths: Vec<PathBuf> },
     Chmod { tab: u64, side: Side, path: PathBuf, mode: u32 },
+    SaveTunnel { spec: TunnelSpec, start: bool },
+    DeleteTunnel(u64),
     Quit,
 }
 
@@ -191,11 +365,71 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 });
                 r
             }
+            Dialog::Preferences(form) => {
+                ui.heading("Préférences");
+                ui.add_space(6.0);
+                egui::Grid::new("prefs").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.label("Éditeur de texte");
+                    ui.add(
+                        TextEdit::singleline(&mut form.editor)
+                            .hint_text(format!("vide = application par défaut ({})", crate::sys::OPENER))
+                            .desired_width(300.0),
+                    );
+                    ui.end_row();
+                    ui.label("");
+                    ui.label(
+                        RichText::new("Commande lancée avec le fichier en argument, par exemple : code -n, gedit, kate, gnome-text-editor, subl.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.end_row();
+                    ui.label("Délai de connexion (s)");
+                    ui.add(TextEdit::singleline(&mut form.timeout).desired_width(60.0));
+                    ui.end_row();
+                });
+                if let Some(err) = &form.error {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                }
+                ui.add_space(8.0);
+                let mut r = DialogResult::Keep;
+                ui.horizontal(|ui| {
+                    if ui.button("Enregistrer").clicked() {
+                        match form.timeout.trim().parse::<u64>() {
+                            Ok(t) if (1..=600).contains(&t) => {
+                                r = DialogResult::SavePreferences { editor: form.editor.trim().to_string(), timeout: t };
+                            }
+                            _ => form.error = Some("Délai : nombre de secondes entre 1 et 600.".into()),
+                        }
+                    }
+                    if ui.button("Annuler").clicked() {
+                        r = DialogResult::Close;
+                    }
+                });
+                r
+            }
+            Dialog::Tunnel(form) => tunnel_form(ui, form),
+            Dialog::DeleteTunnel { id, name } => {
+                ui.heading("Supprimer le tunnel");
+                ui.add_space(6.0);
+                ui.label(format!("Supprimer « {name} » ? S'il est actif, il est arrêté."));
+                ui.add_space(10.0);
+                let mut r = DialogResult::Keep;
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("🗑 Supprimer").color(ui.visuals().error_fg_color)).clicked() {
+                        r = DialogResult::DeleteTunnel(*id);
+                    }
+                    if ui.button("Annuler").clicked() {
+                        r = DialogResult::Close;
+                    }
+                });
+                r
+            }
             Dialog::About => {
                 ui.heading("Oxyterm");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.add_space(6.0);
-                ui.label("Client SSH/SFTP graphique pour Linux, écrit en Rust (egui + libssh2).");
+                ui.label("Client SSH/SFTP, terminal, tunnels et port série, écrit en Rust (egui + libssh2).");
+                ui.label("Logiciel libre sous licence GPL version 3 ou ultérieure.");
                 ui.label("Configuration : ~/.config/oxyterm/config.toml");
                 ui.add_space(8.0);
                 let mut r = DialogResult::Keep;
@@ -383,22 +617,34 @@ pub fn show_prompt(ctx: &egui::Context, tab: &mut SessionTab) -> Option<PromptRe
     let front = tab.prompts.front()?;
     let kind = front.req.kind.clone();
     let title = front.label.clone();
-    let n_inputs = match &kind {
+    prompt_modal(ctx, Id::new(("oxyterm-prompt", tab.id)), &title, &kind, &mut tab.prompt_inputs, &mut tab.prompt_fresh)
+}
+
+/// Fenêtre d'une question (mot de passe, clé d'hôte, conflit…). `title`
+/// indique qui la pose ; `fresh` donne le focus au premier champ.
+pub fn prompt_modal(
+    ctx: &egui::Context,
+    id: Id,
+    title: &str,
+    kind: &PromptKind,
+    inputs: &mut Vec<String>,
+    fresh: &mut bool,
+) -> Option<PromptReply> {
+    let n_inputs = match kind {
         PromptKind::Secret { .. } => 1,
         PromptKind::KeyboardInteractive { prompts, .. } => prompts.len(),
         _ => 0,
     };
-    if tab.prompt_inputs.len() != n_inputs {
-        tab.prompt_inputs = vec![String::new(); n_inputs];
+    if inputs.len() != n_inputs {
+        *inputs = vec![String::new(); n_inputs];
     }
-    let fresh = std::mem::take(&mut tab.prompt_fresh);
-    let inputs = &mut tab.prompt_inputs;
+    let fresh = std::mem::take(fresh);
 
-    let modal = egui::Modal::new(Id::new(("oxyterm-prompt", tab.id))).show(ctx, |ui| {
+    let modal = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_min_width(420.0);
         ui.set_max_width(600.0);
-        ui.label(RichText::new(&title).weak());
-        match &kind {
+        ui.label(RichText::new(title).weak());
+        match kind {
             PromptKind::Secret { title, message } => {
                 ui.heading(format!("🔑 {title}"));
                 ui.add_space(4.0);
@@ -497,7 +743,12 @@ pub fn show_prompt(ctx: &egui::Context, tab: &mut SessionTab) -> Option<PromptRe
                 r
             }
             PromptKind::Conflict(info) => {
-                ui.heading("Le fichier existe déjà");
+                if info.changed_remotely {
+                    ui.heading("⚠ Le fichier a été modifié sur le serveur");
+                    ui.label("Il a changé depuis que vous l'avez ouvert. L'écraser effacera ces modifications.");
+                } else {
+                    ui.heading("Le fichier existe déjà");
+                }
                 ui.add_space(4.0);
                 ui.label(RichText::new(&info.dest).monospace());
                 ui.add_space(4.0);

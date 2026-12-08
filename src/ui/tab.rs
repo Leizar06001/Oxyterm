@@ -11,6 +11,7 @@ use std::time::Duration;
 use chrono::Local;
 
 use crate::config::{ConflictPolicy, ServerProfile, Settings, expand_tilde, home_dir};
+use crate::edit::{self, EditEvent, EditSession, EditState};
 use crate::fsentry;
 use crate::prompt::PromptRequest;
 use crate::session::{BrowseCmd, Notify, SessionEvent, SessionHandle, spawn_session};
@@ -142,6 +143,8 @@ pub struct SessionTab {
     connect_timeout: Duration,
     /// Source des fichiers déposés depuis le gestionnaire de fichiers.
     drop_source: Arc<TransferEnd>,
+    /// Fichiers distants ouverts dans un éditeur local.
+    pub edits: Vec<EditSession>,
 }
 
 impl SessionTab {
@@ -177,6 +180,7 @@ impl SessionTab {
             known_hosts,
             connect_timeout: timeout,
             drop_source: TransferEnd::local(),
+            edits: Vec::new(),
         };
         tab.update_live();
         for side in Side::BOTH {
@@ -238,8 +242,12 @@ impl SessionTab {
         self.overall_state() == ConnState::Connected
     }
 
+    /// Extrémités dont les connexions de transfert restent ouvertes : les
+    /// deux volets et les serveurs des fichiers en cours d'édition.
     fn update_live(&self) {
-        self.transfers.set_live(&[self.panes[0].end.id, self.panes[1].end.id]);
+        let mut ids = vec![self.panes[0].end.id, self.panes[1].end.id];
+        ids.extend(self.edits.iter().map(|e| e.end.id));
+        self.transfers.set_live(&ids);
     }
 
     // ----- Connexions -----
@@ -619,8 +627,7 @@ impl SessionTab {
             self.send(side, BrowseCmd::Chmod { path, mode });
             return None;
         }
-        use std::os::unix::fs::PermissionsExt;
-        match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
+        match crate::sys::set_mode(&path, mode) {
             Ok(()) => {
                 self.refresh_same_place(side);
                 None
@@ -706,6 +713,116 @@ impl SessionTab {
             .enqueue(self.drop_source.clone(), end, paths.into_iter().map(|src| TransferItem { src }).collect(), dir.clone());
         self.log(LogLevel::Info, format!("Envoi de {n} élément(s) vers {label} : {}", dir.display()));
         Ok(format!("{n} élément(s) ajouté(s) à la file d'envoi vers {label}"))
+    }
+}
+
+// ----- Édition de fichiers distants -----
+
+impl SessionTab {
+    /// Ouvre un fichier distant du volet `side` dans l'éditeur local.
+    pub fn edit_remote(&mut self, side: Side, path: PathBuf) -> Option<String> {
+        let slot = self.pane(side);
+        if slot.is_local() || !slot.is_ready() {
+            return Some("Le volet doit être connecté à un serveur.".into());
+        }
+        if let Some(e) = self.edits.iter().find(|e| e.end.id == slot.end.id && e.remote_path == path) {
+            return Some(format!("{} est déjà ouvert (onglet « Éditions »).", e.file_name()));
+        }
+        let end = slot.end.clone();
+        match EditSession::start(end, path.clone(), &edit::cache_root(), &mut self.transfers) {
+            Ok(e) => {
+                self.log(LogLevel::Info, format!("Édition de {} : téléchargement…", path.display()));
+                self.edits.push(e);
+                self.update_live();
+                None
+            }
+            Err(e) => Some(e),
+        }
+    }
+
+    /// Suit les éditions en cours. Renvoie les messages à afficher.
+    pub fn poll_edits(&mut self, editor: &str) -> Vec<(String, bool)> {
+        let mut flashes = Vec::new();
+        let mut logs = Vec::new();
+        for e in &mut self.edits {
+            let Some(ev) = e.poll(&mut self.transfers) else { continue };
+            let name = e.file_name();
+            let server = e.end.label.clone();
+            match ev {
+                EditEvent::Opened => match edit::open_in_editor(editor, &e.local_path) {
+                    Ok(()) => logs.push((LogLevel::Ok, format!("{name} ouvert dans l'éditeur (copie : {})", e.local_path.display()))),
+                    Err(err) => {
+                        logs.push((LogLevel::Error, err.clone()));
+                        flashes.push((format!("{err}. Réglez l'éditeur dans Fichier → Préférences."), true));
+                    }
+                },
+                EditEvent::Uploaded => {
+                    logs.push((LogLevel::Ok, format!("{name} enregistré sur {server} : {}", e.remote_path.display())));
+                    flashes.push((format!("{name} enregistré sur {server}"), false));
+                }
+                EditEvent::UploadCancelled => {
+                    let msg = format!("{name} : modification non envoyée (fichier modifié sur {server})");
+                    logs.push((LogLevel::Error, msg.clone()));
+                    flashes.push((msg, true));
+                }
+                EditEvent::UploadFailed(err) => {
+                    let msg = format!("{name} : envoi impossible — {err}");
+                    logs.push((LogLevel::Error, msg.clone()));
+                    flashes.push((msg, true));
+                }
+                EditEvent::DownloadFailed(err) => {
+                    let msg = format!("{name} : ouverture impossible — {err}");
+                    logs.push((LogLevel::Error, msg.clone()));
+                    flashes.push((msg, true));
+                }
+            }
+        }
+        for (level, text) in logs {
+            self.log(level, text);
+        }
+        flashes
+    }
+
+    /// Des éditions sont-elles surveillées (rafraîchissement périodique) ?
+    pub fn has_live_edits(&self) -> bool {
+        self.edits.iter().any(|e| !matches!(e.state, EditState::Failed(_)))
+    }
+
+    pub fn reopen_edit(&mut self, id: u64, editor: &str) -> Option<String> {
+        let e = self.edits.iter().find(|e| e.id == id)?;
+        if e.state != EditState::Watching && !matches!(e.state, EditState::Uploading(_)) {
+            return Some("Le fichier n'est pas encore téléchargé.".into());
+        }
+        edit::open_in_editor(editor, &e.local_path).err()
+    }
+
+    pub fn send_edit(&mut self, id: u64) {
+        if let Some(e) = self.edits.iter_mut().find(|e| e.id == id) {
+            e.send_now(&mut self.transfers, true);
+        }
+    }
+
+    /// Arrête le suivi. La copie locale est supprimée sauf si elle contient
+    /// des modifications non envoyées.
+    pub fn stop_edit(&mut self, id: u64) {
+        let Some(pos) = self.edits.iter().position(|e| e.id == id) else { return };
+        let e = self.edits.remove(pos);
+        match e.cleanup() {
+            Some(kept) => self.log(
+                LogLevel::Error,
+                format!("{} : modifications non envoyées, copie conservée dans {}", e.file_name(), kept.display()),
+            ),
+            None => self.log(LogLevel::Info, format!("Fin de l'édition de {}", e.file_name())),
+        }
+        self.update_live();
+    }
+}
+
+impl Drop for SessionTab {
+    fn drop(&mut self) {
+        for e in &self.edits {
+            let _ = e.cleanup();
+        }
     }
 }
 

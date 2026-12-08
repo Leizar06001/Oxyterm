@@ -3,7 +3,6 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -112,8 +111,8 @@ pub fn list_local(dir: &Path) -> io::Result<Vec<FileEntry>> {
             is_dir: meta.is_dir(),
             is_link,
             size: if meta.is_dir() { 0 } else { meta.len() },
-            mtime: Some(meta.mtime()),
-            mode: Some(meta.permissions().mode()),
+            mtime: Some(crate::sys::mtime(&meta)),
+            mode: crate::sys::mode(&meta),
         });
     }
     Ok(out)

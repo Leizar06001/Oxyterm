@@ -3,7 +3,11 @@
 mod dialogs;
 mod pane;
 mod screenshot;
+mod serial_tab;
 mod tab;
+mod term_tab;
+mod terminal;
+mod tunnels;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,13 +21,19 @@ use crate::fsentry;
 use crate::session::Notify;
 use crate::transfer::{Direction, JobState};
 
-use dialogs::{Dialog, DialogResult, ServerForm};
+use crate::edit::EditState;
+use crate::tunnel::TunnelSpec;
+use dialogs::{Dialog, DialogResult, PrefsForm, ServerForm, TunnelForm};
 use pane::{DragPayload, PaneAction, PaneOpts, Side};
-use tab::{ConnState, LogLevel, RemoteSide, SessionTab};
+use tab::{ConnState, LogLevel, LogLine, RemoteSide, SessionTab};
+use serial_tab::SerialTab;
+use term_tab::{TermTab, TermTarget};
+use tunnels::{TunnelAction, Tunnels};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum BottomTab {
     Transfers,
+    Edits,
     Log,
 }
 
@@ -36,6 +46,52 @@ enum ServerAction {
     Delete(u64),
     New,
     Import,
+    /// Nouveau tunnel passant par ce serveur.
+    NewTunnel(u64),
+    /// Terminal SSH sur ce serveur.
+    Terminal(u64),
+}
+
+/// Onglet en mode texte : port série ou shell.
+enum Console {
+    Serial(SerialTab),
+    Shell(TermTab),
+}
+
+impl Console {
+    fn title(&self) -> String {
+        match self {
+            Console::Serial(t) => t.title(),
+            Console::Shell(t) => t.title(),
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        match self {
+            Console::Serial(t) => t.tooltip(),
+            Console::Shell(t) => t.tooltip(),
+        }
+    }
+
+    fn status_color(&self) -> Color32 {
+        match self {
+            Console::Serial(t) => t.status_color(),
+            Console::Shell(t) => t.status_color(),
+        }
+    }
+
+    fn poll(&mut self) -> Vec<(String, bool)> {
+        match self {
+            Console::Serial(t) => t.poll(),
+            Console::Shell(t) => t.poll(),
+        }
+    }
+
+    fn focus(&mut self) {
+        if let Console::Shell(t) = self {
+            t.focus();
+        }
+    }
 }
 
 struct DebugOpts {
@@ -50,8 +106,15 @@ pub struct OxyApp {
     config: Config,
     config_path: PathBuf,
     tabs: Vec<SessionTab>,
-    /// `None` = page d'accueil.
+    /// `None` = page d'accueil (ou des tunnels, voir `tunnels_page`).
     active: Option<usize>,
+    tunnels: Tunnels,
+    /// Page des tunnels affichée (quand aucun onglet n'est actif).
+    tunnels_page: bool,
+    /// Onglets série et terminal.
+    consoles: Vec<Console>,
+    /// Onglet série ou terminal affiché (exclusif avec `active` et `tunnels_page`).
+    active_console: Option<usize>,
     dialog: Option<Dialog>,
     server_filter: String,
     selected_server: Option<u64>,
@@ -90,6 +153,10 @@ impl OxyApp {
             config_path,
             tabs: Vec::new(),
             active: None,
+            tunnels: Tunnels::new(notify.clone()),
+            tunnels_page: false,
+            consoles: Vec::new(),
+            active_console: None,
             dialog: None,
             server_filter: String::new(),
             selected_server: None,
@@ -110,6 +177,31 @@ impl OxyApp {
                 start: Instant::now(),
             },
         };
+        let auto: Vec<TunnelSpec> = app.config.tunnels.iter().filter(|t| t.autostart).cloned().collect();
+        for t in &auto {
+            if let Err(e) = app.tunnels.start(t, &app.config) {
+                app.tunnels.push_log(LogLevel::Error, e);
+            }
+        }
+        // Débogage : OXYTERM_TUNNELS=1 ouvre la page des tunnels.
+        app.tunnels_page = std::env::var_os("OXYTERM_TUNNELS").is_some();
+        // Débogage : OXYTERM_SERIAL=/dev/ttyUSB0 ouvre ce port dans un onglet série.
+        if let Some(port) = std::env::var_os("OXYTERM_SERIAL") {
+            app.config.settings.serial.port = port.to_string_lossy().into_owned();
+            app.open_serial();
+            if let Some(Console::Serial(t)) = app.consoles.last_mut() {
+                t.settings.port = port.to_string_lossy().into_owned();
+                t.connect();
+            }
+        }
+        // Débogage : OXYTERM_TERMINAL=local ou nom d'un serveur ouvre un terminal.
+        if let Ok(name) = std::env::var("OXYTERM_TERMINAL") {
+            if name == "local" {
+                app.open_terminal(TermTarget::Local);
+            } else if let Some(p) = app.config.servers.iter().find(|s| s.name == name).cloned() {
+                app.open_terminal(TermTarget::Ssh(Box::new(p)));
+            }
+        }
         // Débogage : OXYTERM_AUTOCONNECT=nom (local + serveur) ou nom1,nom2 (deux serveurs).
         if let Ok(names) = std::env::var("OXYTERM_AUTOCONNECT") {
             let find = |n: &str| app.config.servers.iter().find(|s| s.name == n.trim()).cloned();
@@ -143,7 +235,98 @@ impl OxyApp {
         self.next_tab_id += 1;
         let tab = SessionTab::new(id, left, right, &self.config.settings, self.notify.clone());
         self.tabs.push(tab);
-        self.active = Some(self.tabs.len() - 1);
+        self.show_session(self.tabs.len() - 1);
+    }
+
+    fn show_home(&mut self) {
+        self.active = None;
+        self.tunnels_page = false;
+        self.active_console = None;
+    }
+
+    fn show_tunnels(&mut self) {
+        self.show_home();
+        self.tunnels_page = true;
+    }
+
+    fn show_session(&mut self, idx: usize) {
+        self.show_home();
+        self.active = Some(idx);
+    }
+
+    fn show_console(&mut self, idx: usize) {
+        self.show_home();
+        self.active_console = Some(idx);
+        if let Some(c) = self.consoles.get_mut(idx) {
+            c.focus();
+        }
+    }
+
+    fn open_serial(&mut self) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.consoles.push(Console::Serial(SerialTab::new(id, self.config.settings.serial.clone(), self.notify.clone())));
+        self.show_console(self.consoles.len() - 1);
+    }
+
+    fn open_terminal(&mut self, target: TermTarget) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.consoles.push(Console::Shell(TermTab::new(id, target, &self.config.settings, self.notify.clone())));
+        self.show_console(self.consoles.len() - 1);
+    }
+
+    fn close_console(&mut self, idx: usize) {
+        if idx >= self.consoles.len() {
+            return;
+        }
+        self.consoles.remove(idx);
+        self.active_console = match self.active_console {
+            Some(a) if a > idx => Some(a - 1),
+            Some(a) if a == idx => None,
+            other => other,
+        };
+    }
+
+    fn tunnel_form(&mut self, spec: TunnelSpec, is_new: bool) {
+        let servers = self.config.servers.iter().map(|s| (s.id, s.name.clone())).collect();
+        self.dialog = Some(Dialog::Tunnel(Box::new(TunnelForm::new(spec, is_new, servers))));
+    }
+
+    fn handle_tunnel_action(&mut self, action: TunnelAction) {
+        let find = |id: u64| self.config.tunnels.iter().find(|t| t.id == id).cloned();
+        match action {
+            TunnelAction::New => {
+                let server_id = self
+                    .selected_server
+                    .filter(|id| self.config.server(*id).is_some())
+                    .or(self.config.servers.first().map(|s| s.id))
+                    .unwrap_or(0);
+                self.tunnel_form(TunnelSpec { server_id, ..TunnelSpec::default() }, true);
+            }
+            TunnelAction::Edit(id) => {
+                if let Some(t) = find(id) {
+                    self.tunnel_form(t, false);
+                }
+            }
+            TunnelAction::Delete(id) => {
+                if let Some(t) = find(id) {
+                    self.dialog = Some(Dialog::DeleteTunnel { id, name: t.name });
+                }
+            }
+            TunnelAction::Start(id) => {
+                if let Some(t) = find(id)
+                    && let Err(e) = self.tunnels.start(&t, &self.config)
+                {
+                    self.set_flash(e, true);
+                }
+            }
+            TunnelAction::Stop(id) => {
+                if let Some(t) = find(id) {
+                    self.tunnels.stop(&t);
+                }
+            }
+        }
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -186,7 +369,8 @@ impl OxyApp {
 
     fn menu_bar(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("Fichier", |ui| {
+            let mut bar = Vec::new();
+            bar.push(ui.menu_button("Fichier", |ui| {
                 if ui.button("➕ Nouveau serveur…").clicked() {
                     self.handle_server_action(ServerAction::New);
                     ui.close();
@@ -196,11 +380,16 @@ impl OxyApp {
                     ui.close();
                 }
                 ui.separator();
+                if ui.button("⚙ Préférences…").clicked() {
+                    self.dialog = Some(Dialog::Preferences(Box::new(PrefsForm::new(&self.config.settings))));
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Quitter").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            });
-            ui.menu_button("Session", |ui| {
+            }).response);
+            bar.push(ui.menu_button("Session", |ui| {
                 let active = self.active;
                 let has = active.is_some();
                 if ui.add_enabled(has, egui::Button::new("🔌 Reconnecter")).clicked() {
@@ -221,20 +410,37 @@ impl OxyApp {
                     }
                     ui.close();
                 }
-            });
-            ui.menu_button("Affichage", |ui| {
+            }).response);
+            bar.push(ui.menu_button("Outils", |ui| {
+                let n = self.tunnels.running_count();
+                let label = if n > 0 { format!("🔀 Tunnels SSH ({n} actif(s))") } else { "🔀 Tunnels SSH".into() };
+                if ui.button(label).clicked() {
+                    self.show_tunnels();
+                    ui.close();
+                }
+                if crate::shell::LOCAL_AVAILABLE && ui.button("🖥 Terminal local").clicked() {
+                    self.open_terminal(TermTarget::Local);
+                    ui.close();
+                }
+                if ui.button("🔌 Terminal série…").clicked() {
+                    self.open_serial();
+                    ui.close();
+                }
+            }).response);
+            bar.push(ui.menu_button("Affichage", |ui| {
                 if ui.checkbox(&mut self.config.settings.show_hidden, "Afficher les fichiers cachés").changed() {
                     self.save_config();
                 }
                 ui.separator();
                 egui::widgets::global_theme_preference_buttons(ui);
-            });
-            ui.menu_button("Aide", |ui| {
+            }).response);
+            bar.push(ui.menu_button("Aide", |ui| {
                 if ui.button("À propos").clicked() {
                     self.dialog = Some(Dialog::About);
                     ui.close();
                 }
-            });
+            }).response);
+            switch_menu_on_hover(ui, &bar);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let go = ui.button("Connexion rapide").clicked();
@@ -321,6 +527,10 @@ impl OxyApp {
                             *action = Some(ServerAction::Connect(s.id));
                             ui.close();
                         }
+                        if ui.button("🖥 Ouvrir un terminal").clicked() {
+                            *action = Some(ServerAction::Terminal(s.id));
+                            ui.close();
+                        }
                         for side in Side::BOTH {
                             let label = match side {
                                 Side::Left => "⬅ Afficher dans le volet gauche",
@@ -342,6 +552,10 @@ impl OxyApp {
                         }
                         if ui.button("🗐 Dupliquer").clicked() {
                             *action = Some(ServerAction::Duplicate(s.id));
+                            ui.close();
+                        }
+                        if ui.button("🔀 Nouveau tunnel…").clicked() {
+                            *action = Some(ServerAction::NewTunnel(s.id));
                             ui.close();
                         }
                         ui.separator();
@@ -378,6 +592,11 @@ impl OxyApp {
                 && let Some(id) = sel
             {
                 action = Some(ServerAction::Connect(id));
+            }
+            if ui.add_enabled(sel.is_some(), egui::Button::new("🖥")).on_hover_text("Ouvrir un terminal").clicked()
+                && let Some(id) = sel
+            {
+                action = Some(ServerAction::Terminal(id));
             }
             if ui.add_enabled(sel.is_some(), egui::Button::new("✏")).on_hover_text("Modifier").clicked()
                 && let Some(id) = sel
@@ -429,6 +648,15 @@ impl OxyApp {
                 self.dialog = Some(Dialog::EditServer(Box::new(ServerForm::new(p, true))));
             }
             ServerAction::Import => self.import_ssh_config(),
+            ServerAction::NewTunnel(id) => {
+                self.show_tunnels();
+                self.tunnel_form(TunnelSpec { server_id: id, ..TunnelSpec::default() }, true);
+            }
+            ServerAction::Terminal(id) => {
+                if let Some(p) = self.config.server(id).cloned() {
+                    self.open_terminal(TermTarget::Ssh(Box::new(p)));
+                }
+            }
         }
     }
 
@@ -438,13 +666,29 @@ impl OxyApp {
 
     fn bottom_panel(&mut self, ui: &mut Ui) {
         let Some(idx) = self.active else {
-            ui.weak("Ouvrez une session pour voir ses transferts.");
+            if self.tunnels_page {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("📜 Journal des tunnels").strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("🗑 Effacer").clicked() {
+                            self.tunnels.log.clear();
+                        }
+                    });
+                });
+                ui.separator();
+                log_view(ui, &self.tunnels.log);
+            } else {
+                ui.weak("Ouvrez une session pour voir ses transferts.");
+            }
             return;
         };
         let active_jobs = self.tabs[idx].transfers.active_count();
         ui.horizontal(|ui| {
             let t_label = if active_jobs > 0 { format!("🔄 Transferts ({active_jobs})") } else { "🔄 Transferts".into() };
             ui.selectable_value(&mut self.bottom, BottomTab::Transfers, t_label);
+            let n_edits = self.tabs[idx].edits.len();
+            let e_label = if n_edits > 0 { format!("✏ Éditions ({n_edits})") } else { "✏ Éditions".into() };
+            ui.selectable_value(&mut self.bottom, BottomTab::Edits, e_label);
             ui.selectable_value(&mut self.bottom, BottomTab::Log, "📜 Journal");
             if self.bottom == BottomTab::Transfers {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -477,25 +721,104 @@ impl OxyApp {
         ui.separator();
         match self.bottom {
             BottomTab::Transfers => self.transfers_list(ui, idx),
-            BottomTab::Log => {
-                let tab = &self.tabs[idx];
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &tab.log {
-                            let color = match line.level {
-                                LogLevel::Info => ui.visuals().text_color(),
-                                LogLevel::Ok => Color32::from_rgb(90, 180, 90),
-                                LogLevel::Error => ui.visuals().error_fg_color,
-                            };
-                            ui.horizontal(|ui| {
-                                ui.monospace(RichText::new(&line.time).weak());
-                                ui.label(RichText::new(&line.text).color(color));
-                            });
+            BottomTab::Edits => self.edits_list(ui, idx),
+            BottomTab::Log => log_view(ui, &self.tabs[idx].log),
+        }
+    }
+
+    fn edits_list(&mut self, ui: &mut Ui, idx: usize) {
+        enum EditAction {
+            Open(u64),
+            Send(u64),
+            Stop(u64),
+        }
+        let tab = &self.tabs[idx];
+        if tab.edits.is_empty() {
+            ui.weak("Aucun fichier en cours d'édition. Clic droit sur un fichier distant → « Modifier avec l'éditeur local ». Chaque enregistrement dans l'éditeur renvoie le fichier sur le serveur.");
+            return;
+        }
+        let waiting = tab.prompts.iter().any(|p| p.origin == tab::PromptOrigin::Transfers);
+        let mut action = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for e in &tab.edits {
+                ui.horizontal(|ui| {
+                    ui.label("✏");
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(220.0, ui.spacing().interact_size.y),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_width(220.0);
+                            ui.add(egui::Label::new(RichText::new(e.file_name()).strong()).truncate())
+                        },
+                    )
+                    .inner
+                    .on_hover_text(format!(
+                        "{} : {}\nCopie locale : {}",
+                        e.end.label,
+                        e.remote_path.display(),
+                        e.local_path.display()
+                    ));
+                    let (text, color) = match &e.state {
+                        EditState::Downloading(_) => ("Téléchargement…".to_string(), None),
+                        EditState::Uploading(_) if waiting => {
+                            ("Envoi : question en attente (voir la fenêtre)".to_string(), Some(Color32::from_rgb(230, 170, 40)))
+                        }
+                        EditState::Uploading(_) => ("Envoi…".to_string(), None),
+                        EditState::Failed(err) => (format!("Échec : {err}"), Some(ui.visuals().error_fg_color)),
+                        EditState::Watching if e.unsent => (
+                            "⚠ Modification non envoyée (« Renvoyer » pour écraser)".to_string(),
+                            Some(Color32::from_rgb(230, 170, 40)),
+                        ),
+                        EditState::Watching => {
+                            let when = e
+                                .last_upload
+                                .map(|t| {
+                                    let t: chrono::DateTime<chrono::Local> = t.into();
+                                    format!(" · {} envoi(s), dernier à {}", e.uploads, t.format("%H:%M:%S"))
+                                })
+                                .unwrap_or_default();
+                            (format!("Surveillé : enregistrez dans l'éditeur pour envoyer{when}"), None)
+                        }
+                    };
+                    ui.label(format!("{} · ", e.end.label));
+                    match color {
+                        Some(c) => ui.colored_label(c, text),
+                        None => ui.label(text),
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("⏹ Arrêter").on_hover_text("Arrêter le suivi et supprimer la copie locale (conservée si des modifications n'ont pas été envoyées)").clicked() {
+                            action = Some(EditAction::Stop(e.id));
+                        }
+                        let ready = e.state == EditState::Watching;
+                        if ui
+                            .add_enabled(ready, egui::Button::new("⬆ Renvoyer").small())
+                            .on_hover_text("Envoyer la copie locale maintenant, en écrasant le fichier distant")
+                            .clicked()
+                        {
+                            action = Some(EditAction::Send(e.id));
+                        }
+                        if ui
+                            .add_enabled(ready || matches!(e.state, EditState::Uploading(_)), egui::Button::new("🗗 Ouvrir").small())
+                            .on_hover_text("Rouvrir dans l'éditeur")
+                            .clicked()
+                        {
+                            action = Some(EditAction::Open(e.id));
                         }
                     });
+                });
             }
+        });
+        let editor = self.config.settings.editor.clone();
+        let tab = &mut self.tabs[idx];
+        match action {
+            Some(EditAction::Open(id)) => {
+                if let Some(err) = tab.reopen_edit(id, &editor) {
+                    self.set_flash(err, true);
+                }
+            }
+            Some(EditAction::Send(id)) => tab.send_edit(id),
+            Some(EditAction::Stop(id)) => tab.stop_edit(id),
+            None => {}
         }
     }
 
@@ -626,11 +949,28 @@ impl OxyApp {
     // ------------------------------------------------------------------
 
     fn tab_bar(&mut self, ui: &mut Ui) {
-        let mut close = None;
+        let (mut close, mut select, mut close_console, mut select_console) = (None, None, None, None);
         egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.selectable_label(self.active.is_none(), "🏠 Accueil").clicked() {
-                    self.active = None;
+                let home = self.active.is_none() && !self.tunnels_page && self.active_console.is_none();
+                if ui.selectable_label(home, "🏠 Accueil").clicked() {
+                    self.show_home();
+                }
+                ui.separator();
+                let mut label = "🔀 Tunnels".to_string();
+                let n = self.tunnels.running_count();
+                if n > 0 {
+                    label.push_str(&format!(" ({n})"));
+                }
+                if !self.tunnels.prompts.is_empty() {
+                    label.push_str(" ❗");
+                }
+                if ui
+                    .selectable_label(self.tunnels_page, label)
+                    .on_hover_text("Tunnels SSH : redirections de ports et proxy SOCKS")
+                    .clicked()
+                {
+                    self.show_tunnels();
                 }
                 for (i, t) in self.tabs.iter().enumerate() {
                     let color = match t.overall_state() {
@@ -649,16 +989,63 @@ impl OxyApp {
                         title.push_str(" ❗");
                     }
                     if ui.selectable_label(self.active == Some(i), title).on_hover_text(t.tooltip()).clicked() {
-                        self.active = Some(i);
+                        select = Some(i);
                     }
                     if ui.small_button("🗙").on_hover_text("Fermer l'onglet").clicked() {
                         close = Some(i);
                     }
                 }
+                for (i, c) in self.consoles.iter().enumerate() {
+                    ui.separator();
+                    status_dot(ui, c.status_color());
+                    if ui.selectable_label(self.active_console == Some(i), c.title()).on_hover_text(c.tooltip()).clicked() {
+                        select_console = Some(i);
+                    }
+                    let tip = match c {
+                        Console::Serial(_) => "Fermer (le port est libéré)",
+                        Console::Shell(_) => "Fermer (la session est terminée)",
+                    };
+                    if ui.small_button("🗙").on_hover_text(tip).clicked() {
+                        close_console = Some(i);
+                    }
+                }
             });
         });
+        if let Some(i) = select {
+            self.show_session(i);
+        }
+        if let Some(i) = select_console {
+            self.show_console(i);
+        }
         if let Some(i) = close {
             self.close_tab(i);
+        }
+        if let Some(i) = close_console {
+            self.close_console(i);
+        }
+    }
+
+    fn console_view(&mut self, ui: &mut Ui, idx: usize) {
+        match &mut self.consoles[idx] {
+            Console::Serial(t) => {
+                let out = t.show(ui);
+                if let Some(settings) = out.connected {
+                    self.config.settings.serial = settings;
+                    self.save_config();
+                }
+                if let Some((msg, err)) = out.flash {
+                    self.set_flash(msg, err);
+                }
+            }
+            Console::Shell(t) => {
+                let out = t.show(ui);
+                if let Some((msg, err)) = out.flash {
+                    self.set_flash(msg, err);
+                }
+                if let Some(p) = out.open_files {
+                    self.open_session(p);
+                }
+            }
         }
     }
 
@@ -666,7 +1053,7 @@ impl OxyApp {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.15);
             ui.heading(RichText::new("Oxyterm").size(32.0).strong());
-            ui.label("Client SSH / SFTP pour Linux");
+            ui.label("Terminal SSH, SFTP, tunnels et port série");
             ui.add_space(20.0);
             ui.horizontal(|ui| {
                 let w = 470.0;
@@ -681,10 +1068,13 @@ impl OxyApp {
             ui.add_space(24.0);
             for tip in [
                 "Double-cliquez sur un serveur de la liste pour ouvrir une session.",
+                "Clic droit sur un serveur → « Ouvrir un terminal » pour un shell SSH ; Outils → Terminal local pour cette machine.",
                 "Saisissez utilisateur@hôte:port dans « Connexion rapide » pour une connexion ponctuelle.",
                 "Glissez des fichiers d'un volet à l'autre pour les transférer (dossiers compris).",
                 "Choisissez un serveur en haut d'un volet pour en afficher deux côte à côte et copier directement de l'un à l'autre.",
                 "Clic droit sur un fichier : renommer, supprimer, permissions…",
+                "Onglet « Tunnels » : redirections de ports (-L, -R) et proxy SOCKS (-D) par un serveur SSH.",
+                "Outils → Terminal série : console d'une carte (Arduino, ESP32, routeur…) sur un port USB ou série.",
                 "Raccourcis : F5 actualiser · F2 renommer · Suppr supprimer · Retour arrière dossier parent · Ctrl+A tout sélectionner",
             ] {
                 ui.label(RichText::new(format!("• {tip}")).weak());
@@ -778,8 +1168,14 @@ impl OxyApp {
                     self.dialog = Some(Dialog::Chmod { tab: tab.id, side, path: e.path, mode, octal: format!("{mode:03o}") });
                 }
                 PaneAction::OpenExternal(p) => {
-                    if let Err(e) = std::process::Command::new("xdg-open").arg(&p).spawn() {
-                        self.set_flash(format!("xdg-open : {e}"), true);
+                    if let Err(e) = crate::sys::open_with_default(&p) {
+                        self.set_flash(format!("{} : {e}", crate::sys::OPENER), true);
+                    }
+                }
+                PaneAction::Edit(e) => {
+                    self.bottom = BottomTab::Edits;
+                    if let Some(err) = tab.edit_remote(side, e.path) {
+                        self.set_flash(err, true);
                     }
                 }
                 PaneAction::CopyPath(p) => {
@@ -810,6 +1206,38 @@ impl OxyApp {
                 if connect {
                     self.open_session(profile);
                 }
+            }
+            DialogResult::SavePreferences { editor, timeout } => {
+                self.config.settings.editor = editor;
+                self.config.settings.connect_timeout_secs = timeout;
+                self.save_config();
+                self.set_flash("Préférences enregistrées", false);
+            }
+            DialogResult::SaveTunnel { mut spec, start } => {
+                let was_started = self.tunnels.manager.is_started(spec.id);
+                if spec.id == 0 {
+                    spec.id = self.config.next_tunnel_id();
+                    self.config.tunnels.push(spec.clone());
+                } else if let Some(t) = self.config.tunnels.iter_mut().find(|t| t.id == spec.id) {
+                    *t = spec.clone();
+                }
+                self.save_config();
+                if start || was_started {
+                    if was_started {
+                        self.tunnels.push_log(LogLevel::Info, format!("Tunnel « {} » : redémarré avec les nouveaux réglages", spec.name));
+                    }
+                    if let Err(e) = self.tunnels.start(&spec, &self.config) {
+                        self.set_flash(e, true);
+                    }
+                }
+            }
+            DialogResult::DeleteTunnel(id) => {
+                if let Some(t) = self.config.tunnels.iter().find(|t| t.id == id).cloned() {
+                    self.tunnels.stop(&t);
+                    self.tunnels.manager.forget(id);
+                }
+                self.config.tunnels.retain(|t| t.id != id);
+                self.save_config();
             }
             DialogResult::Quit => {
                 self.quit_confirmed = true;
@@ -851,14 +1279,48 @@ impl OxyApp {
     }
 
     fn prompts(&mut self, ctx: &egui::Context) {
-        let Some(idx) = self.active else { return };
-        let tab = &mut self.tabs[idx];
-        if let Some(reply) = dialogs::show_prompt(ctx, tab) {
-            if let Some(p) = tab.prompts.pop_front() {
+        // Questions de l'onglet actif d'abord, puis celles des tunnels (qui
+        // s'affichent quelle que soit la page).
+        if let Some(idx) = self.active_console
+            && let Some(Console::Shell(t)) = self.consoles.get_mut(idx)
+            && let Some(front) = t.prompts.front()
+        {
+            let kind = front.kind.clone();
+            let title = format!("Terminal « {} »", t.name());
+            let id = Id::new(("oxyterm-term-prompt", t.id));
+            if let Some(reply) = dialogs::prompt_modal(ctx, id, &title, &kind, &mut t.prompt_inputs, &mut t.prompt_fresh) {
+                if let Some(req) = t.prompts.pop_front() {
+                    req.answer(reply);
+                }
+                t.prompt_inputs.clear();
+                t.prompt_fresh = true;
+                t.focus();
+            }
+            return;
+        }
+        if let Some(idx) = self.active
+            && !self.tabs[idx].prompts.is_empty()
+        {
+            let tab = &mut self.tabs[idx];
+            if let Some(reply) = dialogs::show_prompt(ctx, tab) {
+                if let Some(p) = tab.prompts.pop_front() {
+                    p.req.answer(reply);
+                }
+                tab.prompt_inputs.clear();
+                tab.prompt_fresh = true;
+            }
+            return;
+        }
+        let t = &mut self.tunnels;
+        let Some(front) = t.prompts.front() else { return };
+        let (label, kind) = (front.label.clone(), front.req.kind.clone());
+        let id = Id::new("oxyterm-tunnel-prompt");
+        if let Some(reply) = dialogs::prompt_modal(ctx, id, &label, &kind, &mut t.prompt_inputs, &mut t.prompt_fresh) {
+            if let Some(p) = t.prompts.pop_front() {
                 p.req.answer(reply);
             }
-            tab.prompt_inputs.clear();
-            tab.prompt_fresh = true;
+            t.prompt_inputs.clear();
+            t.prompt_fresh = true;
         }
     }
 
@@ -927,8 +1389,20 @@ impl eframe::App for OxyApp {
                 flashes.push(f);
             }
         }
+        let editor = self.config.settings.editor.clone();
+        for t in &mut self.tabs {
+            flashes.extend(t.poll_edits(&editor));
+        }
+        flashes.extend(self.tunnels.poll(&self.config));
+        for c in &mut self.consoles {
+            flashes.extend(c.poll());
+        }
         for (msg, err) in flashes {
             self.set_flash(msg, err);
+        }
+        // Surveillance des fichiers en cours d'édition.
+        if self.tabs.iter().any(|t| t.has_live_edits()) {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
         // Pendant un transfert, rafraîchit régulièrement la vitesse affichée.
         if self.tabs.iter().any(|t| t.transfers.active_count() > 0) {
@@ -968,7 +1442,20 @@ impl eframe::App for OxyApp {
                 }
                 None => {
                     let n = self.tabs.iter().filter(|t| t.is_connected()).count();
-                    ui.weak(format!("{} session(s) ouverte(s) · {n} connectée(s)", self.tabs.len()));
+                    let mut text = format!("{} session(s) ouverte(s) · {n} connectée(s)", self.tabs.len());
+                    let tunnels = self.tunnels.running_count();
+                    if tunnels > 0 {
+                        text.push_str(&format!(" · {tunnels} tunnel(s) actif(s)"));
+                    }
+                    let serial = self.consoles.iter().filter(|c| matches!(c, Console::Serial(t) if t.is_open())).count();
+                    if serial > 0 {
+                        text.push_str(&format!(" · {serial} port(s) série ouvert(s)"));
+                    }
+                    let shells = self.consoles.iter().filter(|c| matches!(c, Console::Shell(t) if t.is_running())).count();
+                    if shells > 0 {
+                        text.push_str(&format!(" · {shells} terminal(aux)"));
+                    }
+                    ui.weak(text);
                 }
             });
         });
@@ -979,17 +1466,28 @@ impl eframe::App for OxyApp {
             .size_range(160.0..=450.0)
             .show(ui, |ui| self.servers_panel(ui));
 
-        egui::Panel::bottom("transfers")
-            .resizable(true)
-            .default_size(170.0)
-            .size_range(80.0..=600.0)
-            .show(ui, |ui| self.bottom_panel(ui));
+        if self.active_console.is_none() {
+            egui::Panel::bottom("transfers")
+                .resizable(true)
+                .default_size(170.0)
+                .size_range(80.0..=600.0)
+                .show(ui, |ui| self.bottom_panel(ui));
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            let console = self.active_console.filter(|i| *i < self.consoles.len());
             match self.active {
                 Some(idx) if idx < self.tabs.len() => self.session_view(ui, idx),
+                _ if console.is_some() => self.console_view(ui, console.unwrap_or(0)),
+                _ if self.tunnels_page => {
+                    self.active = None;
+                    let actions = self.tunnels.page(ui, &self.config);
+                    for a in actions {
+                        self.handle_tunnel_action(a);
+                    }
+                }
                 _ => {
                     self.active = None;
                     self.welcome(ui);
@@ -1020,7 +1518,38 @@ impl eframe::App for OxyApp {
     }
 }
 
+/// Comportement habituel d'une barre de menus : quand un menu est ouvert,
+/// survoler le titre d'un autre menu l'ouvre à sa place (egui n'ouvre les
+/// menus qu'au clic).
+fn switch_menu_on_hover(ui: &Ui, buttons: &[egui::Response]) {
+    let ctx = ui.ctx();
+    let popup_id = |r: &egui::Response| egui::Popup::default_response_id(r);
+    let Some(open) = buttons.iter().position(|r| egui::Popup::is_id_open(ctx, popup_id(r))) else { return };
+    if let Some(hovered) = buttons.iter().position(|r| r.hovered())
+        && hovered != open
+    {
+        egui::Popup::open_id(ctx, popup_id(&buttons[hovered]));
+        ctx.request_repaint();
+    }
+}
+
 /// Pastille de couleur (dessinée : le glyphe « ● » ne s'affiche pas avec les polices par défaut).
+fn log_view(ui: &mut Ui, log: &[LogLine]) {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+        for line in log {
+            let color = match line.level {
+                LogLevel::Info => ui.visuals().text_color(),
+                LogLevel::Ok => Color32::from_rgb(90, 180, 90),
+                LogLevel::Error => ui.visuals().error_fg_color,
+            };
+            ui.horizontal(|ui| {
+                ui.monospace(RichText::new(&line.time).weak());
+                ui.label(RichText::new(&line.text).color(color));
+            });
+        }
+    });
+}
+
 fn status_dot(ui: &mut Ui, color: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.5, color);
@@ -1149,4 +1678,69 @@ pub fn run() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("Oxyterm", options, Box::new(|cc| Ok(Box::new(OxyApp::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, PointerButton, Pos2, RawInput, Rect, vec2};
+
+    /// Barre de menus de test : renvoie le centre de chaque titre et
+    /// l'identifiant de son menu.
+    fn frame(ctx: &egui::Context, events: Vec<Event>) -> Vec<(Pos2, Id)> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let _ = ctx.run_ui(input, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                let mut bar = Vec::new();
+                for name in ["Fichier", "Session", "Aide"] {
+                    bar.push(
+                        ui.menu_button(name, |ui| {
+                            let _ = ui.button(format!("{name} : entrée"));
+                        })
+                        .response,
+                    );
+                }
+                switch_menu_on_hover(ui, &bar);
+                out = bar.iter().map(|r| (r.rect.center(), egui::Popup::default_response_id(r))).collect();
+            });
+        });
+        out
+    }
+
+    #[test]
+    fn menu_bar_switches_on_hover() {
+        let ctx = egui::Context::default();
+        let items = frame(&ctx, vec![]);
+        let open = |i: usize| egui::Popup::is_id_open(&ctx, items[i].1);
+        let p = items[0].0;
+        // Clic sur « Fichier » : son menu s'ouvre.
+        frame(
+            &ctx,
+            vec![
+                Event::PointerMoved(p),
+                Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        frame(
+            &ctx,
+            vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        frame(&ctx, vec![]);
+        assert!(open(0), "le clic doit ouvrir « Fichier »");
+        // Survol de « Session » : bascule sans clic.
+        frame(&ctx, vec![Event::PointerMoved(items[1].0)]);
+        frame(&ctx, vec![]);
+        assert!(open(1), "le menu survolé doit s'ouvrir");
+        assert!(!open(0));
+        // Sans menu ouvert, un simple survol n'ouvre rien.
+        egui::Popup::close_all(&ctx);
+        frame(&ctx, vec![Event::PointerMoved(items[2].0)]);
+        frame(&ctx, vec![]);
+        assert!(!open(2));
+    }
 }

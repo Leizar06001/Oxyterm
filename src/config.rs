@@ -176,6 +176,7 @@ impl ServerProfile {
 pub fn local_username() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
+        .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "root".into())
 }
 
@@ -206,6 +207,10 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_hosts: Option<PathBuf>,
     pub connect_timeout_secs: u64,
+    /// Commande de l'éditeur pour les fichiers distants (vide : xdg-open).
+    pub editor: String,
+    /// Derniers réglages de port série utilisés.
+    pub serial: crate::serial::SerialSettings,
 }
 
 impl Default for Settings {
@@ -215,6 +220,8 @@ impl Default for Settings {
             conflict_policy: ConflictPolicy::Ask,
             known_hosts: None,
             connect_timeout_secs: 15,
+            editor: String::new(),
+            serial: crate::serial::SerialSettings::default(),
         }
     }
 }
@@ -233,6 +240,8 @@ pub struct Config {
     pub settings: Settings,
     #[serde(default, rename = "server")]
     pub servers: Vec<ServerProfile>,
+    #[serde(default, rename = "tunnel")]
+    pub tunnels: Vec<crate::tunnel::TunnelSpec>,
 }
 
 impl Config {
@@ -283,12 +292,10 @@ impl Config {
         let text = toml::to_string_pretty(self).context("Sérialisation de la configuration")?;
         let tmp = path.with_extension("toml.tmp");
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
+            let mut f = crate::sys::private_file()
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .mode(0o600)
                 .open(&tmp)
                 .with_context(|| format!("Écriture de {}", tmp.display()))?;
             f.write_all(text.as_bytes())?;
@@ -300,6 +307,10 @@ impl Config {
 
     pub fn next_id(&self) -> u64 {
         self.servers.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn next_tunnel_id(&self) -> u64 {
+        self.tunnels.iter().map(|t| t.id).max().unwrap_or(0) + 1
     }
 
     pub fn server(&self, id: u64) -> Option<&ServerProfile> {

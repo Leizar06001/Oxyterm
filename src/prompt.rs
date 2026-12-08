@@ -27,6 +27,8 @@ pub struct ConflictInfo {
     pub src_mtime: Option<i64>,
     pub dst_size: u64,
     pub dst_mtime: Option<i64>,
+    /// Le fichier distant a changé depuis son ouverture pour édition.
+    pub changed_remotely: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +61,7 @@ pub enum ConflictChoice {
     Cancel,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PromptReply {
     Text(Vec<String>),
     HostKey(HostKeyDecision),

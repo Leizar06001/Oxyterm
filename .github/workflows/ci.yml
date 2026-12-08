@@ -1,0 +1,83 @@
+# Compilation à chaque push : Linux (avec clippy et les tests), Windows et
+# macOS. Les exécutables produits sont joints à l'exécution (« Artifacts »).
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux — clippy, tests, compilation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # openssh-server : les tests d'intégration lancent leur propre sshd
+      # (port libre sur 127.0.0.1, clés jetables).
+      - name: Dépendances système
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libssh2-1-dev openssh-server openssh-client
+
+      # Version fixée : celle avec laquelle le code est vérifié (une nouvelle
+      # version de clippy pourrait ajouter des avertissements).
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+      - name: Compilation (release)
+        run: cargo build --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxyterm-linux-x86_64
+          path: target/release/oxyterm
+          if-no-files-found: error
+
+  build:
+    name: ${{ matrix.name }} — compilation
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            artifact: oxyterm-windows-x86_64
+            binary: target/release/oxyterm.exe
+          - name: macOS
+            os: macos-latest
+            artifact: oxyterm-macos-arm64
+            binary: target/release/oxyterm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilation (release)
+        run: cargo build --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error

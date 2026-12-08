@@ -1,7 +1,9 @@
 # Oxyterm
 
-Client SSH/SFTP graphique pour Linux, écrit en Rust (egui + libssh2), inspiré de MobaXterm.
-Première étape : gestion des serveurs, navigation dans les dossiers et transferts de fichiers.
+Client SSH/SFTP graphique pour Linux (Windows et macOS : expérimental), écrit en Rust
+(egui + libssh2), inspiré de MobaXterm :
+gestion des serveurs, terminal SSH et local, navigation et transferts de fichiers (y compris
+d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
 
 ## Fonctionnalités
 
@@ -35,6 +37,40 @@ Première étape : gestion des serveurs, navigation dans les dossiers et transfe
   - si le fichier existe : demander, écraser, ignorer, ou écraser s'il est différent.
 - Les transferts passent par **une connexion SSH dédiée** : la navigation reste fluide pendant
   un gros transfert. Les mots de passe ne sont gardés qu'en mémoire, le temps de la session.
+- **Édition d'un fichier distant avec un éditeur local** (clic droit → « Modifier avec l'éditeur
+  local ») : le fichier est téléchargé dans `~/.cache/oxyterm/edit`, ouvert dans l'éditeur, et
+  renvoyé à chaque enregistrement. Si le fichier a changé sur le serveur entre-temps, Oxyterm
+  demande avant d'écraser. L'éditeur se règle dans Fichier → Préférences (vide : application
+  par défaut du bureau).
+- **Terminal SSH** (clic droit sur un serveur → « Ouvrir un terminal », ou bouton 🖥 sous la
+  liste) et **terminal local** (Outils → Terminal local, avec votre shell) :
+  - émulation xterm complète (`alacritty_terminal`) : 256 couleurs et couleurs 24 bits, écran
+    alternatif (`vim`, `htop`, `less`), collage encadré, titre de fenêtre, historique de 10 000
+    lignes, molette transmise aux programmes plein écran ;
+  - la taille du terminal suit celle de la fenêtre ;
+  - « Relancer » (ou Entrée une fois la session terminée) rouvre une session sans redemander le
+    mot de passe ; « Fichiers » ouvre le même serveur dans un onglet SFTP ;
+  - si l'affichage ne suit pas (un `cat` énorme), le serveur est freiné au lieu de remplir la
+    mémoire.
+- **Tunnels SSH** (onglet « Tunnels ») :
+  - local (`-L`) : un port de cette machine mène à un service vu depuis le serveur ;
+  - distant (`-R`) : un port ouvert sur le serveur mène à un service de cette machine ;
+  - dynamique (`-D`) : proxy SOCKS 4a / 5 local dont les connexions sortent par le serveur ;
+  - démarrage automatique au lancement, connexions ouvertes et volume échangé, journal ;
+  - une connexion SSH par tunnel ; un tunnel inactif répond aux sondes du serveur
+    (`ClientAliveInterval`) et reste ouvert.
+- **Terminal série** (Outils → Terminal série) pour la console d'une carte (Arduino, ESP32,
+  routeur, U-Boot, Zephyr…) :
+  - détection des ports USB avec le nom du produit, chemin libre (`/dev/ttyS0`, `/dev/rfcomm0`…) ;
+  - vitesse et format (bits, parité, stop, contrôle de flux), modifiables port ouvert ;
+  - lignes DTR et RTS, break, fin de ligne envoyée par Entrée (CR, LF, CR+LF), écho local ;
+  - émulation VT100 / xterm complète (couleurs, curseur, `alacritty_terminal`), historique de
+    10 000 lignes, sélection à la souris, copie ;
+  - enregistrement des données reçues dans `~/oxyterm-logs`.
+
+  Il faut appartenir au groupe `dialout` (`sudo usermod -aG dialout $USER`, puis rouvrir la
+  session). À l'ouverture du port, Linux active DTR : beaucoup de cartes Arduino et ESP32
+  redémarrent alors, comme avec tout autre logiciel de terminal.
 
 > Pourquoi SFTP plutôt que SCP ? SCP ne sait ni lister un dossier, ni renommer, ni supprimer.
 > SFTP, le sous-système de fichiers de SSH (activé par défaut sur OpenSSH), fait tout cela et
@@ -43,6 +79,7 @@ Première étape : gestion des serveurs, navigation dans les dossiers et transfe
 ## Compilation
 
 Prérequis (Debian/Ubuntu) : Rust ≥ 1.94 et les bibliothèques de développement OpenSSL / libssh2.
+Le port série ne demande rien de plus (les ports sont lus dans `/sys`, sans libudev).
 
 ```sh
 sudo apt install build-essential pkg-config libssl-dev libssh2-1-dev
@@ -51,6 +88,25 @@ cargo build --release
 ```
 
 Installation dans `~/.cargo/bin` : `cargo install --path .`
+
+### Windows et macOS
+
+Le même code compile sous Windows (libssh2 y utilise la cryptographie du système, sans OpenSSL)
+et sous macOS (OpenSSL de Homebrew : `brew install openssl@3`) : `cargo build --release`.
+Ces versions sont compilées à chaque push mais n'ont pas encore été essayées en usage réel.
+Limites connues :
+
+- Windows : pas encore de terminal local (le terminal SSH fonctionne) ; la modification des
+  droits d'un fichier local n'existe pas (les droits des fichiers distants restent modifiables).
+- macOS : le terminal local, le port série et l'ouverture des fichiers (`open`) ne sont pas testés.
+
+### Intégration continue
+
+`.github/workflows/ci.yml` s'exécute à chaque push : sous Linux clippy, tous les tests (avec un
+`sshd` installé pour l'occasion) et la compilation ; sous Windows et macOS la compilation. Les
+exécutables sont téléchargeables depuis la page de l'exécution, rubrique « Artifacts ». Ils
+utilisent les bibliothèques du système : la version Linux demande une distribution récente
+(glibc, OpenSSL 3, libssh2), la version macOS demande `openssl@3` de Homebrew.
 
 ## Utilisation
 
@@ -66,6 +122,17 @@ Installation dans `~/.cargo/bin` : `cargo install --path .`
 | Dossier parent | Retour arrière, ou double-clic sur `..` |
 | Tout sélectionner | Ctrl+A |
 | Ouvrir / transférer la sélection | Entrée |
+| Modifier un fichier distant | clic droit → « Modifier avec l'éditeur local » ; suivi dans l'onglet « Éditions » en bas |
+| Créer un tunnel | onglet « Tunnels » → « Nouveau tunnel », ou clic droit sur un serveur |
+| Terminal SSH | clic droit sur un serveur → « Ouvrir un terminal », ou bouton 🖥 sous la liste |
+| Terminal local | Outils → Terminal local |
+| Terminal série | Outils → Terminal série |
+
+Dans un terminal : Ctrl+C copie la sélection s'il y en a une (sinon envoie ^C), Ctrl+Maj+C
+copie, Ctrl+Maj+V, Maj+Inser ou clic droit → « Coller » collent, Maj+Page préc. / Page suiv. et la
+molette parcourent l'historique, Ctrl+plus / Ctrl+moins changent la taille du texte, double-clic
+sélectionne un mot. Ctrl+V colle dans un terminal série ; dans un shell, il envoie ^V comme les
+terminaux Linux habituels. Alt+lettre envoie Échap puis la lettre (raccourcis de `bash`, `emacs`).
 
 Le glisser-déposer depuis le gestionnaire de fichiers du système fonctionne sous X11 et XWayland.
 winit ne le gère pas encore en Wayland natif : utilisez le volet local dans ce cas. Les fichiers
@@ -80,6 +147,7 @@ déposés partent vers le volet serveur actif.
 show_hidden = false
 conflict_policy = "ask"        # ask | overwrite | skip | overwrite_if_different
 connect_timeout_secs = 15
+editor = "code -n"             # vide : application par défaut (xdg-open)
 # known_hosts = "/chemin/vers/known_hosts"   # défaut : ~/.ssh/known_hosts
 
 [[server]]
@@ -93,7 +161,20 @@ auth = "auto"                  # auto | agent | key | password
 key_path = "/home/moi/.ssh/id_ed25519"
 remote_dir = "/var/www"        # facultatif (défaut : dossier personnel)
 local_dir = "~/projets"        # facultatif
+
+[[tunnel]]
+id = 1
+name = "Base PostgreSQL"
+kind = "local"                 # local | remote | dynamic
+server_id = 1
+listen_host = "127.0.0.1"      # sur le serveur pour un tunnel distant
+listen_port = 5433             # 0 : port libre choisi au démarrage
+dest_host = "localhost"        # vue du serveur (local), de cette machine (distant)
+dest_port = 5432
+autostart = true
 ```
+
+Les derniers réglages de port série utilisés sont gardés dans `[settings.serial]`.
 
 La variable `OXYTERM_CONFIG` permet d'utiliser un autre fichier.
 
@@ -111,7 +192,23 @@ libre, clés générées pour l'occasion, sans toucher à `~/.ssh`). Il vérifie
 - l'envoi et le téléchargement récursifs, comparés octet par octet ;
 - la copie directe entre deux serveurs (arborescence, remplacement, refus d'un conflit, refus de
   copier un dossier dans lui-même) ;
-- les conflits, le renommage, chmod et la suppression récursive.
+- les conflits, le renommage, chmod et la suppression récursive ;
+- l'édition à distance (renvoi à l'enregistrement, conflit si le fichier a changé sur le serveur).
+
+`tests/tunnel_integration.rs` utilise un `sshd` du même genre, qui sonde le client chaque seconde.
+Il vérifie les trois types de tunnel avec plusieurs connexions simultanées et plusieurs Mo dans
+chaque sens, SOCKS 4a et 5, la tenue d'un tunnel inactif sans consommer de processeur, la
+libération du port à l'arrêt (même pendant une question), le port déjà pris, et qu'une seule
+phrase de passe est demandée quand plusieurs tunnels démarrent ensemble.
+
+`tests/shell_integration.rs` ouvre un shell `/bin/sh` sur un `sshd` jetable, puis sur cette
+machine : commandes, taille du terminal et changement de taille, 20 Mo de sortie sans perte,
+code de sortie, perte de la connexion. Un test de l'interface vérifie que la saisie arrive au
+shell et qu'Entrée relance une session terminée. Votre propre shell n'est jamais lancé par les tests.
+
+`tests/serial_integration.rs` ouvre un pseudo-terminal comme port série : réception et envoi
+d'octets bruts, changement de vitesse port ouvert, débranchement. Un test de l'interface vérifie
+que la saisie dans le terminal (texte, Entrée, flèches, Ctrl+C, collage) arrive à l'appareil.
 
 ## Architecture
 
@@ -122,9 +219,14 @@ src/
 ├── ssh.rs         connexion, authentification, opérations SFTP
 ├── session.rs     thread de navigation (une connexion par volet distant)
 ├── transfer.rs    file de transferts (thread dédié, une connexion par serveur concerné)
+├── edit.rs        édition à distance : copie locale, surveillance, renvoi
+├── tunnel.rs      tunnels SSH : un thread et une connexion par tunnel, boucle non bloquante
+├── shell.rs       terminaux : shell distant (canal SSH avec pty) ou local (pseudo-terminal)
+├── serial.rs      ports série : détection, réglages, thread de lecture et d'écriture
 ├── prompt.rs      questions des threads réseau vers l'interface
+├── sys.rs         ce qui dépend du système : poll / WSAPoll, réveil des threads, droits
 ├── fsentry.rs     entrées de fichiers, tri, formatage
-└── ui/            interface egui : onglets, volets, dialogues
+└── ui/            interface egui : onglets, volets, dialogues, terminal, tunnels
 ```
 
 L'interface ne fait jamais d'appel réseau. Elle envoie des commandes aux threads SSH par des
@@ -133,9 +235,17 @@ d'hôte ou un conflit.
 
 ## Pistes pour la suite
 
-- Terminal SSH dans un onglet (la structure en onglets / sessions est prévue pour)
-- Édition d'un fichier distant avec un éditeur local (téléchargement, puis renvoi à l'enregistrement)
+- Terminal : souris pour les programmes qui la demandent (`htop`, `mc`), recherche dans
+  l'historique, transfert d'agent SSH
 - Mots de passe dans le trousseau du système (Secret Service)
-- Tunnels SSH, rebond (ProxyJump), transferts parallèles
+- Rebond (ProxyJump), transferts parallèles
+- Port série : profils enregistrés, affichage hexadécimal, envoi de fichiers (XMODEM / YMODEM)
 - Copie serveur → serveur « en direct » (scp lancé sur le serveur source, avec transfert d'agent),
   quand les deux serveurs peuvent se joindre
+
+## Licence
+
+Oxyterm est un logiciel libre, distribué sous la licence publique générale GNU (GPL) version 3
+ou, à votre choix, toute version ultérieure. Le texte complet se trouve dans [LICENSE](LICENSE).
+
+Ce programme est fourni sans aucune garantie : voir la licence pour les détails.

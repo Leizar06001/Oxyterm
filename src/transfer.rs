@@ -8,7 +8,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -108,6 +107,21 @@ impl Direction {
     }
 }
 
+/// Que faire quand le fichier de destination existe déjà.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictMode {
+    /// Politique choisie dans l'interface (demander, écraser, ignorer…).
+    Policy,
+    /// Écraser sans demander (copie de travail privée).
+    Overwrite,
+    /// Écraser si le fichier distant est toujours celui que l'on connaît
+    /// (taille et date), sinon demander : il a été modifié entre-temps.
+    Guarded { size: u64, mtime: Option<i64> },
+}
+
+/// Taille et date de modification d'un fichier distant.
+pub type RemoteStamp = (u64, Option<i64>);
+
 #[derive(Clone, Debug)]
 pub struct TransferItem {
     pub src: PathBuf,
@@ -145,6 +159,9 @@ pub struct JobProgress {
     pub errors: Vec<String>,
     pub started: Option<Instant>,
     pub finished: Option<Instant>,
+    /// Hors politique par défaut : état du fichier distant après le dernier
+    /// fichier transféré (source d'un téléchargement, destination d'un envoi).
+    pub remote_stamp: Option<RemoteStamp>,
 }
 
 impl Default for JobProgress {
@@ -161,6 +178,7 @@ impl Default for JobProgress {
             errors: Vec::new(),
             started: None,
             finished: None,
+            remote_stamp: None,
         }
     }
 }
@@ -170,6 +188,7 @@ pub struct TransferJob {
     pub src: Arc<TransferEnd>,
     pub dst: Arc<TransferEnd>,
     pub direction: Direction,
+    pub mode: ConflictMode,
     pub items: Vec<TransferItem>,
     pub dst_dir: PathBuf,
     pub label: String,
@@ -255,6 +274,17 @@ impl TransferManager {
         items: Vec<TransferItem>,
         dst_dir: PathBuf,
     ) -> Option<u64> {
+        self.enqueue_with(src, dst, items, dst_dir, ConflictMode::Policy)
+    }
+
+    pub fn enqueue_with(
+        &mut self,
+        src: Arc<TransferEnd>,
+        dst: Arc<TransferEnd>,
+        items: Vec<TransferItem>,
+        dst_dir: PathBuf,
+        mode: ConflictMode,
+    ) -> Option<u64> {
         let direction = Direction::between(&src, &dst)?;
         if items.is_empty() {
             return None;
@@ -273,6 +303,7 @@ impl TransferManager {
             src,
             dst,
             direction,
+            mode,
             items,
             dst_dir,
             label,
@@ -311,7 +342,7 @@ impl TransferManager {
     pub fn retry(&mut self, id: u64) {
         if let Some(job) = self.jobs.iter().find(|j| j.id == id).cloned() {
             self.jobs.retain(|j| j.id != id);
-            self.enqueue(job.src.clone(), job.dst.clone(), job.items.clone(), job.dst_dir.clone());
+            self.enqueue_with(job.src.clone(), job.dst.clone(), job.items.clone(), job.dst_dir.clone(), job.mode);
         }
     }
 
@@ -327,6 +358,10 @@ impl TransferManager {
 
     pub fn remove(&mut self, id: u64) {
         self.jobs.retain(|j| j.id != id || !j.progress().state.is_finished());
+    }
+
+    pub fn job(&self, id: u64) -> Option<&Arc<TransferJob>> {
+        self.jobs.iter().find(|j| j.id == id)
     }
 }
 
@@ -517,6 +552,7 @@ impl<'a> JobRun<'a> {
             src_mtime,
             dst_size,
             dst_mtime,
+            changed_remotely: matches!(self.job.mode, ConflictMode::Guarded { .. }),
         }
     }
 
@@ -692,8 +728,8 @@ impl<'a> JobRun<'a> {
                 src: src.to_path_buf(),
                 dst,
                 size: meta.len(),
-                mtime: Some(meta.mtime()),
-                mode: Some(meta.permissions().mode()),
+                mtime: Some(crate::sys::mtime(&meta)),
+                mode: crate::sys::mode(&meta),
             });
         } else {
             self.record_error(format!("{} : fichier spécial ignoré", src.display()));
@@ -768,9 +804,19 @@ impl<'a> JobRun<'a> {
     }
 
     fn decide(&mut self, info: ConflictInfo) -> Decision {
-        let policy = self
-            .sticky
-            .unwrap_or_else(|| *self.ctx.policy.lock().unwrap_or_else(|e| e.into_inner()));
+        let policy = match self.job.mode {
+            ConflictMode::Overwrite => ConflictPolicy::Overwrite,
+            ConflictMode::Guarded { size, mtime } => {
+                if info.dst_size == size && info.dst_mtime == mtime {
+                    ConflictPolicy::Overwrite
+                } else {
+                    ConflictPolicy::Ask
+                }
+            }
+            ConflictMode::Policy => self
+                .sticky
+                .unwrap_or_else(|| *self.ctx.policy.lock().unwrap_or_else(|e| e.into_inner())),
+        };
         match policy {
             ConflictPolicy::Overwrite => Decision::Write,
             ConflictPolicy::Skip => Decision::Skip,
@@ -909,6 +955,11 @@ impl<'a> JobRun<'a> {
                 mtime: mtime.filter(|t| *t >= 0).map(|t| t as u64),
             },
         );
+        if self.job.mode != ConflictMode::Policy
+            && let Ok(st) = sftp.stat(dst)
+        {
+            self.job.lock().remote_stamp = Some((st.size.unwrap_or(0), st.mtime.map(|m| m as i64)));
+        }
         Ok(true)
     }
 
@@ -926,7 +977,7 @@ impl<'a> JobRun<'a> {
             if meta.is_dir() {
                 return Err(FileError::Skip(format!("{} : la destination est un dossier", dst.display())));
             }
-            let info = self.conflict_info(dst, size, mtime, meta.len(), Some(meta.mtime()));
+            let info = self.conflict_info(dst, size, mtime, meta.len(), Some(crate::sys::mtime(&meta)));
             match self.decide(info) {
                 Decision::Write => {}
                 Decision::Skip => return Ok(false),
@@ -968,13 +1019,16 @@ impl<'a> JobRun<'a> {
             return Err(fail(&part, format!("Écriture de {} : {e}", dst.display())));
         }
         if let Some(m) = mode {
-            let _ = local.set_permissions(fs::Permissions::from_mode((m & 0o777) | 0o600));
+            crate::sys::set_file_mode(&local, (m & 0o777) | 0o600);
         }
         if let Some(t) = mtime.filter(|t| *t >= 0) {
             let _ = local.set_modified(UNIX_EPOCH + Duration::from_secs(t as u64));
         }
         drop(local);
         fs::rename(&part, dst).map_err(|e| fail(&part, format!("Renommage vers {} : {e}", dst.display())))?;
+        if self.job.mode != ConflictMode::Policy {
+            self.job.lock().remote_stamp = Some((size, mtime));
+        }
         Ok(true)
     }
 }

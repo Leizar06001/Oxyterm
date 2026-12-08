@@ -1,120 +1,23 @@
 //! Test de bout en bout contre un `sshd` jetable lancé sur 127.0.0.1 (port
 //! libre) avec des clés générées pour l'occasion. Ne touche ni à `~/.ssh` ni
 //! au serveur SSH du système. Ignoré si `/usr/sbin/sshd` est absent.
+// sshd, pseudo-terminaux et /bin/sh : tests exécutés sous Linux.
+#![cfg(target_os = "linux")]
+
+mod common;
 
 use std::fs;
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use oxyterm::config::{AuthMethod, ConflictPolicy, ServerProfile, local_username};
-use oxyterm::prompt::{HostKeyDecision, PromptKind, PromptReply, Prompter};
+use common::{AutoPrompter, keygen, params, start_sshd};
+use oxyterm::config::ConflictPolicy;
+use oxyterm::edit::{EditEvent, EditSession, EditState};
+use oxyterm::prompt::{PromptKind, PromptReply, Prompter};
 use oxyterm::session::{BrowseCmd, SessionEvent, spawn_session};
-use oxyterm::ssh::{self, AuthCache, ConnectParams};
+use oxyterm::ssh::{self, AuthCache};
 use oxyterm::transfer::{JobState, TransferEnd, TransferItem, TransferManager};
-
-const SSHD: &str = "/usr/sbin/sshd";
-
-struct Sshd {
-    child: Child,
-    port: u16,
-    dir: PathBuf,
-}
-
-impl Drop for Sshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn keygen(path: &Path, passphrase: &str) {
-    let st = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", passphrase, "-C", "oxyterm-test", "-f"])
-        .arg(path)
-        .status()
-        .expect("ssh-keygen");
-    assert!(st.success());
-}
-
-fn start_sshd(dir: &Path) -> Sshd {
-    fs::create_dir_all(dir).unwrap();
-    for f in ["host_key", "host_key.pub", "client_key", "client_key.pub", "client_enc", "client_enc.pub"] {
-        let _ = fs::remove_file(dir.join(f));
-    }
-    keygen(&dir.join("host_key"), "");
-    keygen(&dir.join("client_key"), "");
-    keygen(&dir.join("client_enc"), "secret");
-    let auth_keys = format!(
-        "{}{}",
-        fs::read_to_string(dir.join("client_key.pub")).unwrap(),
-        fs::read_to_string(dir.join("client_enc.pub")).unwrap()
-    );
-    fs::write(dir.join("authorized_keys"), auth_keys).unwrap();
-
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let config = format!(
-        "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\nPidFile {d}/sshd.pid\n\
-         AuthorizedKeysFile {d}/authorized_keys\nUsePAM no\nStrictModes no\n\
-         PasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n\
-         AllowUsers {user}\nSubsystem sftp internal-sftp\nLogLevel ERROR\n",
-        d = dir.display(),
-        user = local_username()
-    );
-    fs::write(dir.join("sshd_config"), config).unwrap();
-    let child = Command::new(SSHD)
-        .args(["-D", "-e", "-f"])
-        .arg(dir.join("sshd_config"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("lancement de sshd");
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(10), "sshd ne démarre pas");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Sshd { child, port, dir: dir.to_path_buf() }
-}
-
-/// Répond automatiquement : accepte la clé d'hôte, fournit la phrase de passe.
-#[derive(Default)]
-struct AutoPrompter {
-    asked: Mutex<Vec<String>>,
-}
-
-impl Prompter for AutoPrompter {
-    fn ask(&self, kind: PromptKind) -> PromptReply {
-        let tag = match &kind {
-            PromptKind::HostKey(i) => format!("hostkey:{}", i.key_type),
-            PromptKind::Secret { .. } => "secret".to_string(),
-            PromptKind::KeyboardInteractive { .. } => "kbd".to_string(),
-            PromptKind::Conflict(_) => "conflict".to_string(),
-        };
-        self.asked.lock().unwrap().push(tag);
-        match kind {
-            PromptKind::HostKey(_) => PromptReply::HostKey(HostKeyDecision::AcceptAndSave),
-            PromptKind::Secret { .. } => PromptReply::Text(vec!["secret".into()]),
-            _ => PromptReply::Cancel,
-        }
-    }
-}
-
-fn params(server: &Sshd, key: &str, known_hosts: &Path) -> ConnectParams {
-    let mut p = ServerProfile::new(1);
-    p.host = "127.0.0.1".into();
-    p.port = server.port;
-    p.auth = AuthMethod::Key;
-    p.key_path = Some(server.dir.join(key));
-    ConnectParams {
-        profile: p,
-        known_hosts: known_hosts.to_path_buf(),
-        connect_timeout: Duration::from_secs(10),
-        op_timeout: Duration::from_secs(30),
-    }
-}
 
 fn wait_event(rx: &std::sync::mpsc::Receiver<SessionEvent>, mut pred: impl FnMut(&SessionEvent) -> bool) -> SessionEvent {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -151,6 +54,34 @@ fn wait_jobs(tm: &TransferManager) -> Vec<String> {
     auto.asked.into_inner().unwrap()
 }
 
+/// Fait avancer une session d'édition jusqu'au premier événement. Les
+/// conflits reçoivent `conflict_reply` ; renvoie aussi les questions posées.
+fn drive_edit(tm: &mut TransferManager, edit: &mut EditSession, conflict_reply: PromptReply) -> (EditEvent, Vec<String>) {
+    let mut asked = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < deadline, "édition : aucun événement");
+        while let Ok(ev) = tm.events.try_recv() {
+            if let SessionEvent::Prompt(req) = ev {
+                match &req.kind {
+                    PromptKind::Conflict(info) => {
+                        asked.push(format!("conflict:{}", info.changed_remotely));
+                        req.answer(conflict_reply.clone());
+                    }
+                    _ => {
+                        asked.push("other".into());
+                        req.answer(PromptReply::Cancel);
+                    }
+                }
+            }
+        }
+        if let Some(ev) = edit.poll(tm) {
+            return (ev, asked);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
 fn write_tree(root: &Path) {
     fs::create_dir_all(root.join("sous/dossier")).unwrap();
     fs::write(root.join("a.txt"), b"bonjour\n").unwrap();
@@ -178,8 +109,7 @@ fn assert_same_tree(a: &Path, b: &Path) {
 
 #[test]
 fn end_to_end_against_local_sshd() {
-    if !Path::new(SSHD).exists() {
-        eprintln!("{SSHD} absent : test ignoré");
+    if !common::sshd_available() {
         return;
     }
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oxyterm-e2e");
@@ -380,6 +310,46 @@ fn end_to_end_against_local_sshd() {
     assert!(p8.errors.iter().any(|e| e.contains("sous-dossiers")), "{:?}", p8.errors);
     assert!(!remote_root.join("sous/sous").exists());
 
+    // --- 6. Édition d'un fichier distant avec un éditeur local. La politique
+    // globale (ici « ignorer ») ne s'applique pas aux renvois de l'édition.
+    tm.set_policy(ConflictPolicy::Skip);
+    let edited = remote_root.join("note.txt");
+    fs::write(&edited, b"ligne 1\n").unwrap();
+    let cache = base.join("edit-cache");
+    let mut edit = EditSession::start(remote_end.clone(), edited.clone(), &cache, &mut tm).expect("édition");
+    assert_eq!(drive_edit(&mut tm, &mut edit, PromptReply::Cancel), (EditEvent::Opened, vec![]));
+    assert_eq!(fs::read(&edit.local_path).unwrap(), b"ligne 1\n");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(edit.local_path.parent().unwrap()).unwrap().permissions().mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
+    }
+    // Enregistrement dans l'éditeur → renvoi automatique, sans question.
+    fs::write(&edit.local_path, b"ligne 1\nligne 2\n").unwrap();
+    assert_eq!(drive_edit(&mut tm, &mut edit, PromptReply::Cancel), (EditEvent::Uploaded, vec![]));
+    assert_eq!(fs::read(&edited).unwrap(), b"ligne 1\nligne 2\n");
+    // Deuxième enregistrement : l'état distant connu a été mis à jour.
+    fs::write(&edit.local_path, b"version 3\n").unwrap();
+    assert_eq!(drive_edit(&mut tm, &mut edit, PromptReply::Cancel), (EditEvent::Uploaded, vec![]));
+    assert_eq!(fs::read(&edited).unwrap(), b"version 3\n");
+    // Modifié sur le serveur entre-temps : on demande ; « Annuler » laisse le
+    // fichier distant intact et ne relance pas d'envoi tout seul.
+    fs::write(&edited, b"change ailleurs\n").unwrap();
+    fs::write(&edit.local_path, b"version 4\n").unwrap();
+    let (ev, asked) = drive_edit(&mut tm, &mut edit, PromptReply::Cancel);
+    assert_eq!((ev, asked), (EditEvent::UploadCancelled, vec!["conflict:true".to_string()]));
+    assert_eq!(fs::read(&edited).unwrap(), b"change ailleurs\n");
+    assert!(edit.unsent && edit.has_unsent_changes());
+    assert_eq!(edit.state, EditState::Watching);
+    // Renvoi forcé à la demande de l'utilisateur.
+    assert!(edit.send_now(&mut tm, true));
+    assert_eq!(drive_edit(&mut tm, &mut edit, PromptReply::Cancel), (EditEvent::Uploaded, vec![]));
+    assert_eq!(fs::read(&edited).unwrap(), b"version 4\n");
+    assert!(!edit.has_unsent_changes());
+    assert_eq!(edit.cleanup(), None);
+    assert!(!edit.local_path.exists());
+    tm.set_policy(ConflictPolicy::Overwrite);
+
     // Aucune copie entre deux extrémités locales.
     assert!(tm.enqueue(local_end.clone(), TransferEnd::local(), vec![TransferItem { src: local_src.join("a.txt") }], base.clone()).is_none());
 
@@ -392,7 +362,7 @@ fn end_to_end_against_local_sshd() {
 
     sess.send(BrowseCmd::Delete(vec![remote_root.clone()]));
     match wait_event(&sess.events, |e| matches!(e, SessionEvent::OpDone(_) | SessionEvent::OpError(_))) {
-        SessionEvent::OpDone(msg) => assert!(msg.starts_with("14 élément"), "{msg}"),
+        SessionEvent::OpDone(msg) => assert!(msg.starts_with("15 élément"), "{msg}"),
         other => panic!("{other:?}"),
     }
     assert!(!remote_root.exists());

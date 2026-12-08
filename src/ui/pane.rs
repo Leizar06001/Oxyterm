@@ -65,6 +65,8 @@ pub enum PaneAction {
     NewFolder,
     Chmod(FileEntry),
     OpenExternal(PathBuf),
+    /// Modifier un fichier distant avec l'éditeur local.
+    Edit(FileEntry),
     CopyPath(PathBuf),
 }
 
@@ -398,6 +400,10 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
                                 .clicked()
                             {
                                 ctx_action = Some(PaneAction::Transfer(targets.clone()));
+                                ui.close();
+                            }
+                            if !pane.local && !e.is_dir && ui.button("✏ Modifier avec l'éditeur local").clicked() {
+                                ctx_action = Some(PaneAction::Edit(e.clone()));
                                 ui.close();
                             }
                             if pane.local && ui.button("🗗 Ouvrir avec l'application par défaut").clicked() {

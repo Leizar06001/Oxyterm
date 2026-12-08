@@ -1,0 +1,365 @@
+//! Onglet « terminal » : un shell sur un serveur SSH ou sur cette machine.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
+
+use eframe::egui::{Align, Color32, Layout, RichText, Ui};
+
+use crate::config::{ServerProfile, Settings, home_dir};
+use crate::prompt::PromptRequest;
+use crate::session::Notify;
+use crate::shell::{self, ShellEvent, ShellHandle};
+use crate::ssh::{AuthCache, ConnectParams};
+
+use super::status_dot;
+use super::terminal::{KeyOpts, Terminal};
+
+/// Données affichées au plus par image : au-delà, la suite attend l'image
+/// suivante (l'interface reste fluide pendant un `cat` de gros fichier).
+const FRAME_BUDGET: usize = 1 << 20;
+
+pub enum TermTarget {
+    Ssh(Box<ServerProfile>),
+    /// Le shell de l'utilisateur, sur cette machine.
+    Local,
+    /// Programme donné (tests : jamais le shell de l'utilisateur).
+    #[cfg(all(test, unix))]
+    Program(crate::shell::LocalShell),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TermState {
+    /// Connexion en cours (étape affichée).
+    Starting(String),
+    Running,
+    /// Session terminée : erreur, ou `None` si le shell s'est arrêté.
+    Ended(Option<String>),
+}
+
+pub struct TermTab {
+    pub id: u64,
+    pub target: TermTarget,
+    known_hosts: PathBuf,
+    connect_timeout: Duration,
+    /// Gardé d'une session à l'autre : « Relancer » ne redemande pas le mot de passe.
+    auth: Arc<AuthCache>,
+    handle: Option<ShellHandle>,
+    pub state: TermState,
+    term: Terminal,
+    pub prompts: VecDeque<PromptRequest>,
+    pub prompt_inputs: Vec<String>,
+    pub prompt_fresh: bool,
+    /// Taille connue du shell.
+    size: (u16, u16),
+    notify: Notify,
+}
+
+/// Ce que l'application doit faire après l'affichage de l'onglet.
+#[derive(Default)]
+pub struct TermOutput {
+    pub flash: Option<(String, bool)>,
+    /// Ouvrir les fichiers de ce serveur dans un onglet SFTP.
+    pub open_files: Option<ServerProfile>,
+}
+
+impl TermTab {
+    pub fn new(id: u64, target: TermTarget, settings: &Settings, notify: Notify) -> Self {
+        let mut tab = Self {
+            id,
+            target,
+            known_hosts: settings.known_hosts_path(),
+            connect_timeout: Duration::from_secs(settings.connect_timeout_secs.max(1)),
+            auth: Arc::new(AuthCache::default()),
+            handle: None,
+            state: TermState::Ended(None),
+            term: Terminal::new(),
+            prompts: VecDeque::new(),
+            prompt_inputs: Vec::new(),
+            prompt_fresh: true,
+            size: (80, 24),
+            notify,
+        };
+        tab.start();
+        tab
+    }
+
+    /// Lance (ou relance) le shell.
+    pub fn start(&mut self) {
+        self.handle = None;
+        self.prompts.clear();
+        let (cols, rows) = self.term.size();
+        self.size = (cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
+        let (cols, rows) = self.size;
+        let handle = match &self.target {
+            TermTarget::Ssh(profile) => {
+                self.state = TermState::Starting("Connexion…".into());
+                self.term.feed(format!("\x1b[32m[Connexion à {}…]\x1b[0m\r\n", profile.target()).as_bytes());
+                let params = ConnectParams {
+                    profile: (**profile).clone(),
+                    known_hosts: self.known_hosts.clone(),
+                    connect_timeout: self.connect_timeout,
+                    op_timeout: Duration::from_secs(30),
+                };
+                shell::spawn_ssh(params, self.auth.clone(), cols, rows, self.notify.clone())
+            }
+            TermTarget::Local => {
+                self.state = TermState::Starting("Lancement…".into());
+                shell::spawn_local(None, home_dir(), cols, rows, self.notify.clone())
+            }
+            #[cfg(all(test, unix))]
+            TermTarget::Program(p) => {
+                self.state = TermState::Starting("Lancement…".into());
+                shell::spawn_local(Some(p.clone()), home_dir(), cols, rows, self.notify.clone())
+            }
+        };
+        self.handle = Some(handle);
+        self.term.grab_focus();
+    }
+
+    pub fn name(&self) -> String {
+        match &self.target {
+            TermTarget::Ssh(p) => p.display_name(),
+            TermTarget::Local => "Local".into(),
+            #[cfg(all(test, unix))]
+            TermTarget::Program(p) => p.program.clone(),
+        }
+    }
+
+    pub fn title(&self) -> String {
+        let mut t = format!("🖥 {}", self.name());
+        if !self.prompts.is_empty() {
+            t.push_str(" ❗");
+        }
+        t
+    }
+
+    pub fn tooltip(&self) -> String {
+        let what = match &self.target {
+            TermTarget::Ssh(p) => format!("Terminal SSH — {}", p.target()),
+            #[cfg(all(test, unix))]
+            TermTarget::Program(_) => "Terminal sur cette machine".into(),
+            TermTarget::Local => "Terminal sur cette machine".into(),
+        };
+        let state = match &self.state {
+            TermState::Starting(s) => s.clone(),
+            TermState::Running => self.term.title().unwrap_or_else(|| "en cours".into()),
+            TermState::Ended(None) => "terminé".into(),
+            TermState::Ended(Some(e)) => format!("erreur : {e}"),
+        };
+        format!("{what} — {state}")
+    }
+
+    pub fn status_color(&self) -> Color32 {
+        match self.state {
+            TermState::Running => Color32::from_rgb(80, 190, 90),
+            TermState::Starting(_) => Color32::from_rgb(230, 170, 40),
+            TermState::Ended(None) => Color32::GRAY,
+            TermState::Ended(Some(_)) => Color32::from_rgb(200, 70, 70),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    pub fn focus(&mut self) {
+        self.term.grab_focus();
+    }
+
+    /// Lit ce que le shell a envoyé. Renvoie les messages pour la barre d'état.
+    pub fn poll(&mut self) -> Vec<(String, bool)> {
+        let mut flashes = Vec::new();
+        let Some(h) = &self.handle else { return flashes };
+        let mut budget = FRAME_BUDGET;
+        let mut fed = false;
+        let mut ended = None;
+        loop {
+            if budget == 0 {
+                // Reste à lire : une autre image suivra.
+                (self.notify)();
+                break;
+            }
+            match h.events.try_recv() {
+                Ok(ShellEvent::Data(d)) => {
+                    budget = budget.saturating_sub(d.len());
+                    self.term.feed(&d);
+                    fed = true;
+                }
+                Ok(ShellEvent::Status(s)) => {
+                    if matches!(self.state, TermState::Starting(_)) {
+                        self.state = TermState::Starting(s);
+                    }
+                }
+                Ok(ShellEvent::Prompt(req)) => self.prompts.push_back(req),
+                Ok(ShellEvent::Started) => self.state = TermState::Running,
+                Ok(ShellEvent::Closed(e)) => {
+                    ended = Some(e);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    ended = Some(Some("session interrompue".into()));
+                    break;
+                }
+            }
+        }
+        if fed {
+            h.resume();
+            let replies = self.term.take_replies();
+            h.write(&replies);
+        }
+        if let Some(e) = ended {
+            self.handle = None;
+            self.prompts.clear();
+            if let Some(msg) = &e {
+                self.term.feed(format!("\r\n\x1b[31m[{msg}]\x1b[0m\r\n").as_bytes());
+                flashes.push((format!("Terminal « {} » : {msg}", self.name()), true));
+            }
+            self.term.feed("\x1b[2m[Entrée : nouvelle session]\x1b[0m\r\n".as_bytes());
+            self.state = TermState::Ended(e);
+        }
+        flashes
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) -> TermOutput {
+        let mut out = TermOutput::default();
+        ui.horizontal(|ui| {
+            status_dot(ui, self.status_color());
+            ui.label(RichText::new(self.name()).strong());
+            match &self.state {
+                TermState::Starting(s) => {
+                    ui.spinner();
+                    ui.weak(s);
+                }
+                TermState::Running => {
+                    if let Some(t) = self.term.title() {
+                        ui.weak(t);
+                    }
+                }
+                TermState::Ended(None) => {
+                    ui.weak("terminé");
+                }
+                TermState::Ended(Some(e)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+            }
+            ui.separator();
+            let label = if self.is_running() { "🔄 Relancer" } else { "▶ Relancer" };
+            let tip = if self.is_running() { "Ferme cette session et en ouvre une nouvelle" } else { "Ouvre une nouvelle session" };
+            if ui.button(label).on_hover_text(tip).clicked() {
+                self.term.feed(b"\r\n");
+                self.start();
+            }
+            if let TermTarget::Ssh(p) = &self.target
+                && ui.button("📁 Fichiers").on_hover_text("Ouvre les fichiers de ce serveur dans un nouvel onglet").clicked()
+            {
+                out.open_files = Some((**p).clone());
+            }
+            if ui.button("📋 Tout copier").on_hover_text("Copie l'historique et l'écran").clicked() {
+                ui.ctx().copy_text(self.term.all_text());
+                out.flash = Some(("Contenu du terminal copié".into(), false));
+            }
+            if ui.button("🗑 Effacer").clicked() {
+                self.term.clear();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (c, r) = self.term.size();
+                ui.weak(format!("{c}×{r}")).on_hover_text(
+                    "Ctrl+C copie la sélection (sinon envoie ^C) · Ctrl+Maj+C copie · Ctrl+Maj+V, Maj+Inser \
+                     ou clic droit : coller · Maj+Page préc./suiv. et molette : historique · \
+                     Ctrl+plus/moins : taille du texte",
+                );
+            });
+        });
+        ui.add_space(2.0);
+
+        let typed = self.term.show(ui, KeyOpts { enter: b"\r", ctrl_v_pastes: false });
+        // Session terminée : Entrée en ouvre une nouvelle.
+        if self.handle.is_none() && matches!(self.state, TermState::Ended(_)) && typed.contains(&b'\r') {
+            self.term.feed(b"\r\n");
+            self.start();
+        }
+        if let Some(h) = &self.handle {
+            h.write(&typed);
+            let (cols, rows) = self.term.size();
+            let size = (cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
+            if size != self.size {
+                self.size = size;
+                h.resize(size.0, size.1);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Instant;
+
+    use eframe::egui::{self, Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
+
+    use super::*;
+    use crate::shell::LocalShell;
+
+    fn frame(ctx: &egui::Context, tab: &mut TermTab, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            tab.show(ui);
+        });
+        tab.poll();
+    }
+
+    fn enter() -> Event {
+        Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    /// Affiche des images jusqu'à ce que l'écran contienne `needle`.
+    fn wait_for(ctx: &egui::Context, tab: &mut TermTab, needle: &str) {
+        let t0 = Instant::now();
+        while !tab.term.all_text().contains(needle) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "« {needle} » attendu :\n{}", tab.term.all_text());
+            std::thread::sleep(Duration::from_millis(10));
+            frame(ctx, tab, vec![]);
+        }
+    }
+
+    #[test]
+    fn typing_reaches_the_shell() {
+        let sh = LocalShell {
+            program: "/bin/sh".into(),
+            args: vec!["-i".into()],
+            env: vec![("PS1".into(), "$ ".into()), ("HISTFILE".into(), "/dev/null".into()), ("ENV".into(), String::new())],
+        };
+        let mut tab = TermTab::new(1, TermTarget::Program(sh), &Settings::default(), Arc::new(|| {}));
+        let ctx = egui::Context::default();
+        wait_for(&ctx, &mut tab, "$");
+        assert_eq!(tab.state, TermState::Running);
+        // Le terminal a pris le focus tout seul : la saisie lui parvient.
+        frame(&ctx, &mut tab, vec![Event::Text("echo $((6*7))".into()), enter()]);
+        wait_for(&ctx, &mut tab, "\n42");
+        // Taille de la grille transmise au shell.
+        let (c, r) = tab.term.size();
+        frame(&ctx, &mut tab, vec![Event::Text("stty size".into()), enter()]);
+        wait_for(&ctx, &mut tab, &format!("\n{r} {c}"));
+        // Fin du shell, puis Entrée : nouvelle session.
+        frame(&ctx, &mut tab, vec![Event::Text("exit".into()), enter()]);
+        let t0 = Instant::now();
+        while tab.is_running() {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&ctx, &mut tab, vec![]);
+        }
+        assert_eq!(tab.state, TermState::Ended(None));
+        frame(&ctx, &mut tab, vec![enter()]);
+        assert!(tab.is_running());
+        frame(&ctx, &mut tab, vec![Event::Text("echo re$((1+1))".into()), enter()]);
+        wait_for(&ctx, &mut tab, "\nre2");
+    }
+}
