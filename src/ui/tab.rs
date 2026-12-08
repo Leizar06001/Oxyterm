@@ -1034,7 +1034,8 @@ mod tests {
 
     #[test]
     fn swap_keeps_each_pane_whole() {
-        let base = std::env::temp_dir().join(format!("oxyterm-swap-{}", std::process::id()));
+        // Chemin résolu (macOS : /var est un lien vers /private/var).
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!("oxyterm-swap-{}", std::process::id()));
         let (a, b) = (base.join("a"), base.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();

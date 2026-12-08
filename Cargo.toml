@@ -48,6 +48,10 @@ ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
+# Windows : icône et informations de version intégrées à l'exécutable (build.rs).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 # Vérifie que les symboles de l'interface existent dans les polices d'egui.
 ttf-parser = "0.25"

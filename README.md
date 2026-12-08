@@ -66,10 +66,12 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   droit sur un serveur → « Oublier le mot de passe mémorisé » le retire aussi. Sans la case, le
   mot de passe n'est gardé qu'en mémoire, le temps de la session.
 - **Édition d'un fichier distant avec un éditeur local** (clic droit → « Modifier avec l'éditeur
-  local ») : le fichier est téléchargé dans `~/.cache/oxyterm/edit`, ouvert dans l'éditeur, et
+  local ») : le fichier est téléchargé dans `~/.cache/oxyterm/edit` (macOS :
+  `~/Library/Caches/oxyterm/edit`), ouvert dans l'éditeur, et
   renvoyé à chaque enregistrement. Si le fichier a changé sur le serveur entre-temps, Oxyterm
   demande avant d'écraser. L'éditeur se règle dans Fichier → Préférences (vide : application
-  par défaut du bureau).
+  par défaut du bureau). Sous macOS, `Oxyterm.app` reprend au lancement le `PATH` du shell de
+  connexion : `code`, `subl`… sont trouvés comme dans un terminal.
 - **Terminal SSH** (accueil, ➕, clic droit sur un serveur ou bouton 🖥 sous la liste) et
   **terminal local** (accueil, ➕ ou Outils → Terminal local, avec votre shell) :
   - émulation xterm complète (`alacritty_terminal`) : 256 couleurs et couleurs 24 bits, écran
@@ -152,8 +154,9 @@ Limites connues :
 ### Intégration continue
 
 `.github/workflows/ci.yml` s'exécute à chaque push : sous Linux clippy, tous les tests (avec un
-`sshd` installé pour l'occasion) et la compilation ; sous Windows la compilation ; sous macOS
-l'application et son image disque (`./macos/build-app.sh`). Les exécutables sont téléchargeables
+`sshd` installé pour l'occasion) et la compilation ; sous Windows les tests unitaires et la
+compilation ; sous macOS les tests unitaires, l'application et son image disque
+(`./macos/build-app.sh`). Les exécutables sont téléchargeables
 depuis la page de l'exécution, rubrique « Artifacts ». La version Linux utilise les bibliothèques
 du système et demande une distribution récente (glibc, OpenSSL 3, libssh2) ; la version macOS
 est une image disque contenant `Oxyterm.app`, qui n'a besoin de rien d'autre.
@@ -217,8 +220,10 @@ déposés partent vers le volet serveur actif.
 
 ## Configuration
 
-`~/.config/oxyterm/config.toml` (droits 0600). Aucun secret n'y est enregistré : les mots de
-passe mémorisés sont dans le trousseau du système.
+`~/.config/oxyterm/config.toml` sous Linux, `~/Library/Application Support/oxyterm/config.toml`
+sous macOS, `%APPDATA%\oxyterm\config\config.toml` sous Windows (Aide → À propos affiche le
+chemin ; droits 0600). Aucun secret n'y est enregistré : les mots de passe mémorisés sont dans le
+trousseau du système.
 
 ```toml
 [settings]
@@ -320,6 +325,8 @@ l'horodatage, et que chaque symbole affiché existe dans les polices d'egui.
 ## Architecture
 
 ```
+assets/            icône (dessinée par make-icon.swift : PNG, .ico Windows) ; build.rs l'intègre
+                   à l'exécutable Windows, macos/build-app.sh à Oxyterm.app
 src/
 ├── config.rs      profils, réglages, import ~/.ssh/config
 ├── knownhosts.rs  vérification / ajout des clés d'hôte (format OpenSSH)

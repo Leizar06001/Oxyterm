@@ -210,7 +210,19 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let sel = pane.selected.len();
-            let label = transfer_label(pane, opts, sel);
+            let mut label = transfer_label(pane, opts, sel);
+            // Volet étroit : flèche et nombre seulement (le verbe est dans l'infobulle).
+            let full = egui::WidgetText::from(label.as_str())
+                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
+                .size()
+                .x
+                + 2.0 * ui.spacing().button_padding.x;
+            if ui.available_width() < full {
+                label = match pane.side {
+                    Side::Left => format!("{sel} ➡"),
+                    Side::Right => format!("⬅ {sel}"),
+                };
+            }
             if ui
                 .add_enabled(enabled && opts.can_transfer && sel > 0, egui::Button::new(label))
                 .on_hover_text(opts.transfer_tip)

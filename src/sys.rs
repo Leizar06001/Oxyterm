@@ -261,6 +261,74 @@ pub fn open_with_default(path: &Path) -> io::Result<std::process::Child> {
     c.stdin(std::process::Stdio::null()).spawn()
 }
 
+/// macOS : une application ouverte depuis le Finder reçoit un `PATH` réduit
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`), où `code` ou `subl` sont introuvables.
+/// On reprend celui du shell de connexion de l'utilisateur. Modifie
+/// l'environnement : à appeler au début de `main`, avant tout autre thread.
+pub fn adopt_login_shell_path() {
+    #[cfg(target_os = "macos")]
+    {
+        // Lancé depuis un terminal : le PATH est déjà le bon.
+        if std::env::var_os("TERM").is_some() {
+            return;
+        }
+        if let Some(path) = login_shell_path() {
+            // SAFETY : appelé au début de `main`, aucun autre thread ne lit l'environnement.
+            unsafe { std::env::set_var("PATH", path) };
+        }
+    }
+}
+
+/// `PATH` du shell de connexion de l'utilisateur (au plus 3 s d'attente).
+#[cfg(target_os = "macos")]
+fn login_shell_path() -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    const MARK: &str = "__OXYTERM_PATH__=";
+    let mut child = Command::new(user_shell())
+        .args(["-l", "-c", &format!("printf '\\n{MARK}%s\\n' \"$PATH\"")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Un profil de shell trop lent ne retarde pas le lancement plus de 3 s.
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(3) => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    out.lines().find_map(|l| l.strip_prefix(MARK)).map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+}
+
+/// Shell de connexion de l'utilisateur (`$SHELL`, sinon la base des comptes).
+#[cfg(target_os = "macos")]
+fn user_shell() -> std::ffi::OsString {
+    if let Some(s) = std::env::var_os("SHELL").filter(|s| !s.is_empty()) {
+        return s;
+    }
+    // SAFETY : getpwuid renvoie un pointeur vers une zone statique, lue aussitôt.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_shell.is_null() {
+            use std::os::unix::ffi::OsStrExt;
+            return std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr((*pw).pw_shell).to_bytes()).to_os_string();
+        }
+    }
+    "/bin/zsh".into()
+}
+
 /// Commande saisie par l'utilisateur (« code -n », « gedit --new-window »…),
 /// lancée par le shell avec `path` en dernier argument.
 pub fn shell_command_with_file(command: &str, path: &Path) -> Command {
@@ -299,12 +367,22 @@ mod tests {
         assert_eq!(poll(&mut fds, 0), 0, "rien à lire au départ");
         tx.wake();
         tx.wake();
+        // macOS : un datagramme local arrive un peu après l'envoi ; sans cette
+        // attente, le second pourrait arriver après `drain`.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let mut fds = [PollFd::new(rx.raw(), IN)];
         assert_eq!(poll(&mut fds, 1000), 1);
         assert!(fds[0].revents() & IN != 0);
         rx.drain();
         let mut fds = [PollFd::new(rx.raw(), IN)];
         assert_eq!(poll(&mut fds, 0), 0, "vidé");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_shell_path_is_read() {
+        let path = login_shell_path().expect("PATH du shell de connexion");
+        assert!(path.split(':').any(|d| d == "/usr/bin"), "{path}");
     }
 
     #[test]

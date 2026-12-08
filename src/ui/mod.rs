@@ -584,7 +584,7 @@ impl OxyApp {
                     ui.close();
                 }
                 if ui.button("À propos").clicked() {
-                    self.dialog = Some(Dialog::About);
+                    self.dialog = Some(Dialog::About { config: self.config_path.clone() });
                     ui.close();
                 }
             }).response);
@@ -593,10 +593,12 @@ impl OxyApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let go = ui.button("Connexion rapide").clicked();
+                // Rétrécit plutôt que de passer sur les menus.
+                let width = (ui.available_width() - 8.0).clamp(60.0, 220.0);
                 let resp = ui.add(
                     TextEdit::singleline(&mut self.quick)
                         .hint_text("utilisateur@hôte:port")
-                        .desired_width(220.0),
+                        .desired_width(width),
                 );
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if go || enter {
@@ -686,22 +688,36 @@ impl OxyApp {
             ui.selectable_value(&mut self.bottom, BottomTab::Log, "📜 Journal");
             if self.bottom == BottomTab::Transfers {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(active_jobs > 0, egui::Button::new("⏹ Tout annuler")).clicked() {
+                    // Place restante à côté des onglets : boutons réduits à
+                    // leur icône si elle manque.
+                    let compact = ui.available_width() < 640.0;
+                    let (cancel, clear) =
+                        if compact { ("⏹", "🗑") } else { ("⏹ Tout annuler", "🗑 Effacer les terminés") };
+                    if ui
+                        .add_enabled(active_jobs > 0, egui::Button::new(cancel))
+                        .on_hover_text("Annuler tous les transferts")
+                        .clicked()
+                    {
                         self.tabs[idx].transfers.cancel_all();
                     }
-                    if ui.button("🗑 Effacer les terminés").clicked() {
+                    if ui.button(clear).on_hover_text("Retirer les transferts terminés de la liste").clicked() {
                         self.tabs[idx].transfers.clear_finished();
                     }
                     let mut policy = self.config.settings.conflict_policy;
+                    let width = (ui.available_width() - if compact { 8.0 } else { 150.0 }).clamp(90.0, 230.0);
                     egui::ComboBox::from_id_salt("conflict-policy")
                         .selected_text(policy.label())
-                        .width(230.0)
+                        .width(width)
                         .show_ui(ui, |ui| {
                             for p in ConflictPolicy::ALL {
                                 ui.selectable_value(&mut policy, p, p.label());
                             }
-                        });
-                    ui.label("Si le fichier existe :");
+                        })
+                        .response
+                        .on_hover_text("Si le fichier existe déjà à l'arrivée");
+                    if !compact {
+                        ui.label("Si le fichier existe :");
+                    }
                     if policy != self.config.settings.conflict_policy {
                         self.config.settings.conflict_policy = policy;
                         for t in &self.tabs {
@@ -1859,8 +1875,17 @@ fn location_header(
         a.group.cmp(&b.group).then_with(|| fsentry::natural_cmp(&a.display_name(), &b.display_name()))
     });
     let shown = remote.map(|r| r.profile.id);
-    // Moins large dans un volet étroit (place pour le bouton de transfert).
-    let width = (ui.available_width() - 150.0).clamp(90.0, 220.0);
+    let disconnected = remote.is_some_and(|r| matches!(r.state, ConnState::Disconnected(_)));
+    // Moins large dans un volet étroit : place gardée pour le bouton de
+    // transfert et, si besoin, l'état « Déconnecté » (abrégé en ⚠).
+    let compact = ui.available_width() < 380.0;
+    let reserve = match (compact, disconnected) {
+        (false, false) => 150.0,
+        (false, true) => 270.0,
+        (true, false) => 80.0,
+        (true, true) => 140.0,
+    };
+    let width = (ui.available_width() - reserve).clamp(90.0, 220.0);
     egui::ComboBox::from_id_salt(("location", tab_id, side == Side::Left))
         .selected_text(RichText::new(current).strong())
         .width(width)
@@ -1893,7 +1918,8 @@ fn location_header(
             }
             // Le détail de l'erreur est affiché dans le volet.
             ConnState::Disconnected(_) => {
-                ui.colored_label(ui.visuals().error_fg_color, "Déconnecté");
+                let text = if compact { "⚠" } else { "Déconnecté" };
+                ui.colored_label(ui.visuals().error_fg_color, text).on_hover_text("Déconnecté");
                 if ui.button("🔌").on_hover_text("Reconnecter").clicked() {
                     *reconnect = true;
                 }
@@ -1909,7 +1935,10 @@ pub fn run() -> eframe::Result<()> {
             .with_title("Oxyterm")
             .with_app_id("oxyterm")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([800.0, 500.0]),
+            .with_min_inner_size([800.0, 500.0])
+            .with_icon(Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png")).unwrap_or_default(),
+            )),
         ..Default::default()
     };
     eframe::run_native("Oxyterm", options, Box::new(|cc| Ok(Box::new(OxyApp::new(cc)))))

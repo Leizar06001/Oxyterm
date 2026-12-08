@@ -351,7 +351,7 @@ pub enum Dialog {
     DeleteTunnel { id: u64, name: String },
     Serial(Box<SerialForm>),
     DeleteSerial { id: u64, name: String },
-    About,
+    About { config: PathBuf },
 }
 
 pub enum DialogResult {
@@ -589,13 +589,16 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 });
                 r
             }
-            Dialog::About => {
+            Dialog::About { config } => {
                 ui.heading("Oxyterm");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.add_space(6.0);
                 ui.label("Client SSH/SFTP, terminal, tunnels et port série, écrit en Rust (egui + libssh2).");
                 ui.label("Logiciel libre sous licence GPL version 3 ou ultérieure.");
-                ui.label("Configuration : ~/.config/oxyterm/config.toml");
+                ui.horizontal(|ui| {
+                    ui.label("Configuration :");
+                    ui.monospace(config.display().to_string());
+                });
                 ui.add_space(8.0);
                 let mut r = DialogResult::Keep;
                 if ui.button("Fermer").clicked() {
