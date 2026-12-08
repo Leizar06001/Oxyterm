@@ -457,7 +457,7 @@ pub(super) fn run(shell: Option<LocalShell>, dir: PathBuf, cols: u16, rows: u16,
         env.extend(s.env.iter().cloned());
         tty::Shell::new(s.program, s.args)
     });
-    let options = tty::Options { shell, working_directory: Some(dir), drain_on_exit: true, env };
+    let options = tty::Options { shell, working_directory: Some(dir), drain_on_exit: true, env, escape_args: true };
     let mut pty = tty::new(&options, window_size(cols, rows), 0).map_err(|e| format!("lancement du shell impossible : {e}"))?;
     ctx.send(ShellEvent::Started);
     let mut out: Vec<u8> = Vec::new();
