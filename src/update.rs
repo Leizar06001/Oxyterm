@@ -68,10 +68,16 @@ struct ApiRelease {
     assets: Vec<Asset>,
 }
 
+/// AppImage en cours d'exécution (variable posée par son lanceur).
+fn appimage() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
 /// Nom du fichier publié pour cette plateforme.
 pub fn asset_name() -> Option<String> {
     let arch = std::env::consts::ARCH;
     match std::env::consts::OS {
+        "linux" if appimage().is_some() => Some(format!("Oxyterm-{arch}.AppImage")),
         "linux" => Some(format!("oxyterm-linux-{arch}")),
         "windows" => Some(format!("oxyterm-windows-{arch}.exe")),
         "macos" => Some(format!("Oxyterm-macos-{}.zip", if arch == "aarch64" { "arm64" } else { arch })),
@@ -210,6 +216,13 @@ enum Target {
 
 impl Target {
     fn current() -> Result<Self> {
+        // AppImage : c'est le fichier AppImage qui est remplacé, pas
+        // l'exécutable monté depuis lui.
+        if cfg!(target_os = "linux")
+            && let Some(image) = appimage()
+        {
+            return Ok(Target::Exe(image));
+        }
         let exe = std::env::current_exe().context("emplacement du programme inconnu")?;
         // Linux : un exécutable remplacé pendant que le programme tourne.
         #[cfg(target_os = "linux")]

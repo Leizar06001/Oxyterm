@@ -43,10 +43,30 @@ jobs:
       - name: Compilation (release)
         run: cargo build --release
 
+      # Paquet .deb (dépendances détectées : OpenSSL, glibc…) et AppImage
+      # (OpenSSL compris) avec raccourci de bureau et icône.
+      - name: Paquets Linux (.deb, AppImage)
+        run: |
+          cargo install cargo-deb --version 3.8.0 --locked
+          cargo deb --no-build
+          wget -q -O linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy
+          cp assets/icon.png "$RUNNER_TEMP/oxyterm.png"
+          APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy --appdir AppDir \
+            -e target/release/oxyterm \
+            -d packaging/linux/oxyterm.desktop \
+            -i "$RUNNER_TEMP/oxyterm.png" \
+            --output appimage
+          mkdir dist-linux
+          cp target/release/oxyterm dist-linux/
+          cp target/debian/*.deb dist-linux/
+          cp Oxyterm-x86_64.AppImage dist-linux/
+          ls -la dist-linux
+
       - uses: actions/upload-artifact@v4
         with:
           name: oxyterm-linux-x86_64
-          path: target/release/oxyterm
+          path: dist-linux/
           if-no-files-found: error
 
   windows:
@@ -131,6 +151,8 @@ jobs:
         run: |
           mkdir dist
           cp artifacts/oxyterm-linux-x86_64/oxyterm dist/oxyterm-linux-x86_64
+          cp artifacts/oxyterm-linux-x86_64/*.deb dist/
+          cp artifacts/oxyterm-linux-x86_64/Oxyterm-x86_64.AppImage dist/
           cp artifacts/oxyterm-windows-x86_64/oxyterm.exe dist/oxyterm-windows-x86_64.exe
           cp artifacts/oxyterm-macos-arm64/* dist/
           cd dist

@@ -58,6 +58,22 @@ winresource = "0.1"
 # Vérifie que les symboles de l'interface existent dans les polices d'egui.
 ttf-parser = "0.25"
 
+# Paquet .deb (cargo deb, voir .github/workflows/ci.yml).
+[package.metadata.deb]
+maintainer = "Oxyterm <https://github.com/Leizar06001/Oxyterm>"
+copyright = "Contributeurs d'Oxyterm"
+license-file = ["LICENSE", "0"]
+extended-description = "Client SSH/SFTP graphique : terminal SSH et local, navigation et transferts de fichiers (y compris d'un serveur à l'autre), édition à distance, tunnels SSH, rebonds et terminal série."
+section = "net"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/oxyterm", "usr/bin/", "755"],
+    ["packaging/linux/oxyterm.desktop", "usr/share/applications/", "644"],
+    ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/oxyterm.png", "644"],
+    ["README.md", "usr/share/doc/oxyterm/README.md", "644"],
+]
+
 [profile.release]
 lto = "thin"
 strip = true

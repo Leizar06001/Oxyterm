@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Oxyterm
+GenericName=Client SSH/SFTP
+Comment=Terminal SSH, fichiers SFTP, tunnels et port série
+Exec=oxyterm
+Icon=oxyterm
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=ssh;sftp;terminal;serial;tunnel;scp;
+StartupWMClass=oxyterm

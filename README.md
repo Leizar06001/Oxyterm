@@ -162,6 +162,12 @@ cargo build --release
 
 Installation dans `~/.cargo/bin` : `cargo install --path .`
 
+Versions publiées (page « Releases » de GitHub) : paquet `.deb` (Debian, Ubuntu…,
+`sudo apt install ./oxyterm_*.deb`, avec raccourci dans le menu des applications), AppImage
+(`chmod +x Oxyterm-x86_64.AppImage`, puis la lancer ; OpenSSL compris) ou exécutable seul. La mise à
+jour intégrée remplace l'AppImage ou l'exécutable ; un `.deb` se met à jour en installant le `.deb`
+de la nouvelle version.
+
 ### Windows et macOS
 
 Le même code compile sous Windows (libssh2 y utilise la cryptographie du système, sans OpenSSL) :
@@ -184,7 +190,8 @@ Limites connues :
 ### Intégration continue
 
 `.github/workflows/ci.yml` s'exécute à chaque push : sous Linux clippy, tous les tests (avec un
-`sshd` installé pour l'occasion) et la compilation ; sous Windows les tests unitaires et la
+`sshd` installé pour l'occasion), la compilation, le `.deb` (cargo-deb) et l'AppImage
+(linuxdeploy) ; sous Windows les tests unitaires et la
 compilation ; sous macOS les tests unitaires, l'application et son image disque
 (`./macos/build-app.sh`). Les exécutables sont téléchargeables
 depuis la page de l'exécution, rubrique « Artifacts ». La version Linux utilise les bibliothèques
@@ -208,6 +215,8 @@ La CI compile les trois plateformes puis crée la version GitHub « Oxyterm 0.2.
 | Fichier | Contenu |
 |---|---|
 | `oxyterm-linux-x86_64` | exécutable Linux |
+| `oxyterm_0.2.0-1_amd64.deb` | paquet Debian / Ubuntu |
+| `Oxyterm-x86_64.AppImage` | AppImage Linux (OpenSSL compris) |
 | `oxyterm-windows-x86_64.exe` | exécutable Windows |
 | `Oxyterm-0.2.0-macos-arm64.dmg` | image disque macOS, pour une première installation |
 | `Oxyterm-macos-arm64.zip` | `Oxyterm.app` zippée, pour la mise à jour intégrée |
@@ -394,6 +403,8 @@ src/
 ├── update.rs      mises à jour : dernière version sur GitHub, téléchargement, remplacement
 └── ui/            interface egui : accueil, liste de gauche, onglets, volets, dialogues,
                    terminal, tunnels, partage redimensionnable des zones
+macos/             construction d'Oxyterm.app et de l'image disque
+packaging/linux/   raccourci de bureau (.deb, AppImage)
 ```
 
 L'interface ne fait jamais d'appel réseau (la recherche et le téléchargement des mises à jour
