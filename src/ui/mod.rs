@@ -1851,6 +1851,10 @@ impl eframe::App for OxyApp {
         for (msg, err) in flashes {
             self.set_flash(msg, err);
         }
+        // Port série débranché : son retour est guetté chaque seconde.
+        if self.consoles.iter().any(|c| matches!(c, Console::Serial(t) if t.waiting_reconnect())) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         // Surveillance des fichiers en cours d'édition.
         if self.tabs.iter().any(|t| t.has_live_edits()) {
             ctx.request_repaint_after(Duration::from_millis(500));

@@ -83,6 +83,10 @@ pub struct SerialSettings {
     pub local_echo: bool,
     /// Afficher l'heure de réception au début de chaque ligne.
     pub timestamps: bool,
+    /// Afficher les données reçues en hexadécimal (16 octets par ligne).
+    pub hex: bool,
+    /// Rouvrir le port quand l'appareil, débranché, revient.
+    pub reconnect: bool,
 }
 
 impl Default for SerialSettings {
@@ -97,6 +101,8 @@ impl Default for SerialSettings {
             enter: LineEnding::Cr,
             local_echo: false,
             timestamps: false,
+            hex: false,
+            reconnect: true,
         }
     }
 }

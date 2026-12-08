@@ -416,18 +416,115 @@ fn ssh_loop(
 // ----------------------------------------------------------------------
 
 /// Le terminal local est-il disponible sur ce système ?
-pub const LOCAL_AVAILABLE: bool = cfg!(unix);
+pub const LOCAL_AVAILABLE: bool = cfg!(any(unix, windows));
 
-/// Lance un shell sur cette machine (`None` : le shell de l'utilisateur).
-#[cfg(unix)]
+/// Lance un shell sur cette machine (`None` : le shell de l'utilisateur ;
+/// PowerShell sous Windows).
+#[cfg(any(unix, windows))]
 pub fn spawn_local(shell: Option<LocalShell>, dir: PathBuf, cols: u16, rows: u16, notify: Notify) -> ShellHandle {
     spawn(notify, "shell-local".into(), move |ctx| local::run(shell, dir, cols, rows, ctx))
 }
 
-/// Pas encore de terminal local hors Unix (ConPTY sous Windows).
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn spawn_local(_shell: Option<LocalShell>, _dir: PathBuf, _cols: u16, _rows: u16, _notify: Notify) -> ShellHandle {
-    failed("le terminal local n'est pas encore disponible sur ce système".into())
+    failed("le terminal local n'est pas disponible sur ce système".into())
+}
+
+/// Windows : pseudo-console (ConPTY). Ses tubes se lisent sans bloquer mais
+/// ne se surveillent pas avec `poll` : attente sur la socket de réveil (saisie
+/// immédiate) avec un délai qui s'allonge quand rien ne se passe.
+#[cfg(windows)]
+mod local {
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
+
+use alacritty_terminal::event::{OnResize, WindowSize};
+use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
+
+use super::{Ctx, LocalShell, ShellCmd, ShellEvent, READ_CHUNK};
+use crate::sys;
+
+fn window_size(cols: u16, rows: u16) -> WindowSize {
+    WindowSize { num_lines: rows, num_cols: cols, cell_width: 8, cell_height: 16 }
+}
+
+pub(super) fn run(shell: Option<LocalShell>, dir: PathBuf, cols: u16, rows: u16, ctx: &Ctx) -> Result<Option<String>, String> {
+    let mut env: HashMap<String, String> =
+        [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let shell = shell.map(|s| {
+        env.extend(s.env.iter().cloned());
+        tty::Shell::new(s.program, s.args)
+    });
+    let options = tty::Options { shell, working_directory: Some(dir), drain_on_exit: true, env };
+    let mut pty = tty::new(&options, window_size(cols, rows), 0).map_err(|e| format!("lancement du shell impossible : {e}"))?;
+    ctx.send(ShellEvent::Started);
+    let mut out: Vec<u8> = Vec::new();
+    let mut held: Option<Vec<u8>> = None;
+    let mut buf = vec![0u8; READ_CHUNK];
+    let mut exit: Option<Option<i32>> = None;
+    let mut idle_ms: i32 = 1;
+    loop {
+        if ctx.stopped() {
+            return Ok(None);
+        }
+        ctx.drain_wake();
+        loop {
+            match ctx.cmds.try_recv() {
+                Ok(ShellCmd::Write(d)) => out.extend_from_slice(&d),
+                Ok(ShellCmd::Resize(c, r)) => pty.on_resize(window_size(c, r)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(None),
+            }
+        }
+        let mut progress = false;
+        if !out.is_empty() {
+            match pty.writer().write(&out) {
+                Ok(0) => {}
+                Ok(n) => {
+                    out.drain(..n);
+                    progress = true;
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(_) => out.clear(),
+            }
+        }
+        if ctx.flush_held(&mut held) {
+            // 0 : rien pour l'instant (lecture non bloquante), pas la fin.
+            match pty.reader().read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    ctx.deliver(&mut held, buf[..n].to_vec());
+                    progress = true;
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(_) => exit = exit.or(Some(None)),
+            }
+        }
+        if exit.is_none()
+            && let Some(ChildEvent::Exited(status)) = pty.next_child_event()
+        {
+            exit = Some(status.and_then(|s| s.code()));
+        }
+        // Processus terminé et sortie lue jusqu'au bout.
+        if let Some(code) = exit
+            && !progress
+            && held.is_none()
+        {
+            return Ok(Some(match code {
+                Some(c) if c != 0 => format!("processus terminé (code {c})"),
+                _ => "processus terminé".into(),
+            }));
+        }
+        if progress {
+            idle_ms = 1;
+        } else {
+            sys::poll(&mut [sys::PollFd::new(ctx.wake.raw(), sys::IN)], idle_ms);
+            idle_ms = (idle_ms * 2).min(30);
+        }
+    }
+}
 }
 
 #[cfg(unix)]

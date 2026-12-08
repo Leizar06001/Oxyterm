@@ -42,6 +42,12 @@ pub struct SerialTab {
     pub profile: Option<(u64, String)>,
     /// Horodatage : la prochaine donnée reçue commence une ligne.
     line_start: bool,
+    /// Affichage hexadécimal : octets de la ligne en cours.
+    hex_line: Vec<u8>,
+    /// Saisie hexadécimale à envoyer.
+    hex_input: String,
+    /// Appareil débranché : dernière recherche de son retour.
+    reconnect_wait: Option<std::time::Instant>,
 }
 
 /// Ce que l'application doit faire après l'affichage de l'onglet.
@@ -112,6 +118,9 @@ impl SerialTab {
             notify,
             profile: None,
             line_start: true,
+            hex_line: Vec::new(),
+            hex_input: String::new(),
+            reconnect_wait: None,
         }
     }
 
@@ -155,12 +164,14 @@ impl SerialTab {
     }
 
     pub fn connect(&mut self) {
+        self.reconnect_wait = None;
         self.handle = Some(serial::open(self.settings.clone(), self.notify.clone()));
         self.applied = self.settings.clone();
         self.state = SerialState::Opening;
     }
 
     pub fn disconnect(&mut self) {
+        self.reconnect_wait = None;
         self.handle = None; // ferme le port
         self.state = SerialState::Closed;
         self.term.feed(b"\r\n\x1b[33m[port ferm\xc3\xa9]\x1b[0m\r\n");
@@ -175,9 +186,40 @@ impl SerialTab {
         self.tx += bytes.len() as u64;
     }
 
+    /// En attente du retour de l'appareil débranché (à revérifier chaque seconde).
+    pub fn waiting_reconnect(&self) -> bool {
+        self.reconnect_wait.is_some()
+    }
+
+    /// Données reçues, en texte ou en hexadécimal, horodatées si demandé.
+    fn show_received(&mut self, d: &[u8]) {
+        let now = Local::now().format("%H:%M:%S%.3f").to_string();
+        if self.settings.hex {
+            let stamp = self.settings.timestamps.then_some(now.as_str());
+            let text = hex_lines(d, &mut self.hex_line, stamp);
+            self.term.feed(&text);
+        } else if self.settings.timestamps {
+            self.term.feed(&stamp(d, &mut self.line_start, &now));
+        } else {
+            self.term.feed(d);
+        }
+    }
+
     /// Lit les événements du port. Renvoie les messages pour la barre d'état.
     pub fn poll(&mut self) -> Vec<(String, bool)> {
         let mut flashes = Vec::new();
+        // Appareil débranché : il est cherché chaque seconde, et le port rouvert à son retour.
+        if let Some(t) = self.reconnect_wait
+            && t.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            self.ports = serial::list_ports();
+            if self.port_present() {
+                self.term.feed(b"\x1b[32m[appareil revenu : reconnexion]\x1b[0m\r\n");
+                self.connect();
+            } else {
+                self.reconnect_wait = Some(std::time::Instant::now());
+            }
+        }
         let Some(h) = &self.handle else { return flashes };
         let events: Vec<SerialEvent> = h.events.try_iter().collect();
         let mut replies = Vec::new();
@@ -192,12 +234,7 @@ impl SerialTab {
                 }
                 SerialEvent::Data(d) => {
                     self.rx += d.len() as u64;
-                    if self.settings.timestamps {
-                        let now = Local::now().format("%H:%M:%S%.3f").to_string();
-                        self.term.feed(&stamp(&d, &mut self.line_start, &now));
-                    } else {
-                        self.term.feed(&d);
-                    }
+                    self.show_received(&d);
                     replies.extend(self.term.take_replies());
                     if let Some((path, w)) = &mut self.log
                         && let Err(e) = w.write_all(&d)
@@ -214,6 +251,12 @@ impl SerialTab {
                             self.term.feed(format!("\r\n\x1b[31m[{e}]\x1b[0m\r\n").as_bytes());
                             flashes.push((e.clone(), true));
                             self.state = SerialState::Failed(e);
+                            // Appareil débranché (et non réglage refusé) : on attend son retour.
+                            self.ports = serial::list_ports();
+                            if self.settings.reconnect && !self.port_present() {
+                                self.term.feed(b"\x1b[33m[en attente du retour de l'appareil...]\x1b[0m\r\n");
+                                self.reconnect_wait = Some(std::time::Instant::now());
+                            }
                         }
                         None => self.state = SerialState::Closed,
                     }
@@ -377,6 +420,18 @@ impl SerialTab {
             {
                 self.line_start = true;
             }
+            if ui
+                .checkbox(&mut self.settings.hex, "Hex")
+                .on_hover_text("Affiche les données reçues en hexadécimal, 16 octets par ligne, et permet d'envoyer des octets")
+                .changed()
+            {
+                // La ligne en cours s'arrête là.
+                self.hex_line.clear();
+                self.line_start = true;
+                self.term.feed(b"\r\n");
+            }
+            ui.checkbox(&mut self.settings.reconnect, "Reconnexion")
+                .on_hover_text("Appareil débranché : le port est rouvert automatiquement à son retour");
             ui.separator();
             let log_label = if self.log.is_some() { "⏹ Arrêter le journal" } else { "⏺ Journal" };
             let tip = match &self.log {
@@ -411,8 +466,37 @@ impl SerialTab {
             });
         });
 
+        // Envoi d'octets en hexadécimal.
+        if self.settings.hex {
+            ui.horizontal(|ui| {
+                ui.label("Envoyer (hex) :");
+                let resp = ui.add_enabled(
+                    open,
+                    TextEdit::singleline(&mut self.hex_input).hint_text("ex. 01 A2 FF 0D").desired_width(320.0).code_editor(),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let parsed = parse_hex(&self.hex_input);
+                if ui.add_enabled(open && matches!(parsed, Ok(ref b) if !b.is_empty()), egui::Button::new("Envoyer")).clicked() || enter {
+                    match parsed {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            self.send(&bytes);
+                            resp.request_focus();
+                        }
+                        Ok(_) => {}
+                        Err(e) => out.flash = Some((e, true)),
+                    }
+                }
+                if let Err(e) = parse_hex(&self.hex_input) {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+            });
+        }
+
         if let SerialState::Failed(e) = &self.state {
             ui.colored_label(ui.visuals().error_fg_color, e);
+            if self.reconnect_wait.is_some() {
+                ui.weak("En attente du retour de l'appareil : le port sera rouvert automatiquement.");
+            }
         } else if self.state == SerialState::Closed && self.ports.is_empty() && self.settings.port.trim().is_empty() {
             ui.weak("Aucun port série détecté. Branchez l'appareil puis cliquez sur 🔄, ou saisissez un chemin dans « Autre ».");
         }
@@ -462,6 +546,48 @@ pub fn format_ui(ui: &mut Ui, s: &mut SerialSettings) {
 
 /// Ajoute l'heure `now` (en atténué) au début de chaque ligne de `data`.
 /// `line_start` dit si `data` commence une ligne ; il est mis à jour pour la suite.
+/// Affichage hexadécimal : 16 octets par ligne, puis leur texte (caractères
+/// imprimables, `.` sinon). `line` garde les octets de la ligne en cours d'un
+/// appel à l'autre ; `stamp` : heure au début de chaque ligne.
+fn hex_lines(data: &[u8], line: &mut Vec<u8>, stamp: Option<&str>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in data {
+        if line.is_empty()
+            && let Some(now) = stamp
+        {
+            out.extend_from_slice(format!("\x1b[2m[{now}]\x1b[22m ").as_bytes());
+        }
+        out.extend_from_slice(format!("{b:02X} ").as_bytes());
+        line.push(b);
+        if line.len() == 16 {
+            let text: String = line.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect();
+            out.extend_from_slice(format!(" \x1b[2m|{text}|\x1b[22m\r\n").as_bytes());
+            line.clear();
+        }
+    }
+    out
+}
+
+/// Octets écrits en hexadécimal : « 01 a2 FF », « 0x01,0xA2 », « 01A2FF ».
+fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
+    let mut digits = String::new();
+    for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let t = token.trim_start_matches("0x").trim_start_matches("0X");
+        if t.len() % 2 == 1 && token.len() <= 4 {
+            // « 0xA » ou « A » : un octet sur un seul chiffre.
+            digits.push('0');
+        }
+        digits.push_str(t);
+    }
+    if digits.len() % 2 == 1 {
+        return Err("Hexadécimal : nombre de chiffres impair".into());
+    }
+    (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).map_err(|_| format!("Hexadécimal invalide : « {} »", &digits[i..i + 2])))
+        .collect()
+}
+
 fn stamp(data: &[u8], line_start: &mut bool, now: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 24);
     for &b in data {
@@ -480,6 +606,32 @@ fn stamp(data: &[u8], line_start: &mut bool, now: &str) -> Vec<u8> {
 #[cfg(test)]
 mod stamp_tests {
     use super::*;
+
+    #[test]
+    fn hex_display() {
+        let mut line = Vec::new();
+        // Ligne complète : octets puis texte ; le reste attend l'appel suivant.
+        let data: Vec<u8> = (b'A'..=b'P').chain([0x00, 0xff]).collect();
+        let out = String::from_utf8(hex_lines(&data, &mut line, None)).unwrap();
+        assert!(out.starts_with("41 42 43 "), "{out}");
+        assert!(out.contains("|ABCDEFGHIJKLMNOP|"), "{out}");
+        assert!(out.ends_with("00 FF "), "{out}");
+        assert_eq!(line, [0x00, 0xff]);
+        let out = String::from_utf8(hex_lines(&[0x0d], &mut line, Some("12:00:00.000"))).unwrap();
+        assert_eq!(out, "0D ", "pas d'heure au milieu d'une ligne");
+        line.clear();
+        let out = String::from_utf8(hex_lines(&[0x0a], &mut line, Some("12:00:00.000"))).unwrap();
+        assert!(out.contains("[12:00:00.000]") && out.ends_with("0A "), "{out}");
+    }
+
+    #[test]
+    fn hex_input() {
+        assert_eq!(parse_hex("01 a2 FF").unwrap(), [0x01, 0xa2, 0xff]);
+        assert_eq!(parse_hex("0x1,0xA2; 0d0a").unwrap(), [0x01, 0xa2, 0x0d, 0x0a]);
+        assert_eq!(parse_hex("  ").unwrap(), Vec::<u8>::new());
+        assert!(parse_hex("0G").is_err());
+        assert!(parse_hex("123456789").is_err(), "chiffres impairs");
+    }
 
     /// Une configuration dont l'appareil est débranché garde son port : elle
     /// n'ouvre jamais un autre appareil à sa place.

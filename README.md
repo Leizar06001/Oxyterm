@@ -86,7 +86,8 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   par défaut du bureau). Sous macOS, `Oxyterm.app` reprend au lancement le `PATH` du shell de
   connexion : `code`, `subl`… sont trouvés comme dans un terminal.
 - **Terminal SSH** (accueil, ➕, clic droit sur un serveur ou bouton 🖥 sous la liste) et
-  **terminal local** (accueil, ➕ ou Outils → Terminal local, avec votre shell) :
+  **terminal local** (accueil, ➕ ou Outils → Terminal local, avec votre shell ; PowerShell dans
+  une pseudo-console ConPTY sous Windows) :
   - émulation xterm complète (`alacritty_terminal`) : 256 couleurs et couleurs 24 bits, écran
     alternatif (`vim`, `htop`, `less`), collage encadré, titre de fenêtre, historique de 10 000
     lignes, molette transmise aux programmes plein écran ;
@@ -123,6 +124,10 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   - vitesse et format (bits, parité, stop, contrôle de flux), modifiables port ouvert ;
   - lignes DTR et RTS, break, fin de ligne envoyée par Entrée (CR, LF, CR+LF), écho local ;
   - horodatage : l'heure de réception (à la milliseconde) au début de chaque ligne ;
+  - « Hex » : données reçues en hexadécimal, 16 octets par ligne suivis de leur texte, et champ
+    d'envoi d'octets (`01 A2 FF`, `0x0D,0x0A`…) ;
+  - « Reconnexion » (activée par défaut) : appareil débranché, l'onglet guette son retour et
+    rouvre le port tout seul (jamais après « Déconnecter ») ;
   - émulation VT100 / xterm complète (couleurs, curseur, `alacritty_terminal`), historique de
     10 000 lignes, sélection à la souris, copie ;
   - « ⏺ Journal » : enregistrement des données reçues (brutes) dans `~/oxyterm-logs`.
@@ -172,8 +177,8 @@ clic droit → « Ouvrir », ou Réglages Système → Confidentialité et sécu
 Ces versions sont compilées à chaque push mais n'ont pas encore été essayées en usage réel.
 Limites connues :
 
-- Windows : pas encore de terminal local (le terminal SSH fonctionne) ; la modification des
-  droits d'un fichier local n'existe pas (les droits des fichiers distants restent modifiables).
+- Windows : la modification des droits d'un fichier local n'existe pas (les droits des fichiers
+  distants restent modifiables) ; pas de transfert de l'agent SSH.
 - macOS : le terminal local, le port série et l'ouverture des fichiers (`open`) ne sont pas testés.
 
 ### Intégration continue
@@ -398,11 +403,10 @@ d'hôte ou un conflit.
 
 ## Pistes pour la suite
 
-- Terminal : souris pour les programmes qui la demandent (`htop`, `mc`), recherche dans
-  l'historique, transfert d'agent SSH
-- Rebond (ProxyJump), transferts parallèles
-- Port série : affichage hexadécimal, envoi de fichiers (XMODEM / YMODEM), reconnexion
-  automatique quand l'appareil revient
+- Terminal : souris pour les programmes qui la demandent (`htop`, `mc`) ; transfert de l'agent
+  SSH sous Windows
+- Transferts parallèles
+- Port série : envoi de fichiers (XMODEM / YMODEM)
 - Copie serveur → serveur « en direct » (scp lancé sur le serveur source, avec transfert d'agent),
   quand les deux serveurs peuvent se joindre
 
