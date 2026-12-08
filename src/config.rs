@@ -98,6 +98,19 @@ pub struct ServerProfile {
     /// Dossiers favoris sur ce serveur.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bookmarks: Vec<String>,
+    /// Rebond (ProxyJump) : serveur enregistré par lequel passer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump: Option<u64>,
+    /// Transférer l'agent SSH local au terminal (`ssh -A`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_agent: bool,
+    /// Serveur de rebond résolu d'après `jump` (voir [`Config::resolve_jumps`]) :
+    /// les connexions l'utilisent sans avoir besoin de la configuration.
+    #[serde(skip)]
+    pub jump_via: Option<Box<ServerProfile>>,
+    /// Import de `~/.ssh/config` : nom du premier rebond (`ProxyJump`).
+    #[serde(skip)]
+    pub jump_alias: Option<String>,
 }
 
 impl ServerProfile {
@@ -114,6 +127,10 @@ impl ServerProfile {
             remote_dir: String::new(),
             local_dir: String::new(),
             bookmarks: Vec::new(),
+            jump: None,
+            forward_agent: false,
+            jump_via: None,
+            jump_alias: None,
         }
     }
 
@@ -359,6 +376,40 @@ pub struct Config {
     /// Onglets ouverts à la dernière fermeture (rouverts au lancement).
     #[serde(default, rename = "open_tab", skip_serializing_if = "Vec::is_empty")]
     pub open_tabs: Vec<OpenTab>,
+    /// Commandes enregistrées (menu ⚡ des terminaux).
+    #[serde(default, rename = "snippet", skip_serializing_if = "Vec::is_empty")]
+    pub snippets: Vec<Snippet>,
+}
+
+/// Commande enregistrée, envoyée d'un clic dans un terminal.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Snippet {
+    pub name: String,
+    /// Texte envoyé ; une ligne par commande.
+    pub command: String,
+    /// Valider chaque ligne (Entrée) ; sinon le texte est seulement tapé.
+    #[serde(default = "yes")]
+    pub run: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Snippet {
+    /// Octets à envoyer, `enter` après chaque ligne si `run`.
+    pub fn bytes(&self, enter: &[u8]) -> Vec<u8> {
+        let text = self.command.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            out.extend_from_slice(line.as_bytes());
+            if self.run || i + 1 < lines.len() {
+                out.extend_from_slice(enter);
+            }
+        }
+        out
+    }
 }
 
 /// Onglet ouvert à la fermeture du programme, rouvert au lancement suivant.
@@ -444,8 +495,12 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Config> {
         match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("Fichier de configuration invalide : {}", path.display())),
+            Ok(text) => {
+                let mut config: Config = toml::from_str(&text)
+                    .with_context(|| format!("Fichier de configuration invalide : {}", path.display()))?;
+                config.resolve_jumps();
+                Ok(config)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e).with_context(|| format!("Lecture de {}", path.display())),
         }
@@ -514,23 +569,73 @@ impl Config {
     /// Ajoute les hôtes de `~/.ssh/config` absents de la liste. Renvoie le nombre ajouté.
     pub fn import_profiles(&mut self, imported: Vec<ServerProfile>) -> usize {
         let mut added = 0;
+        let mut jumps: Vec<(u64, String)> = Vec::new();
         for mut p in imported {
             let exists = self.servers.iter().any(|s| {
                 s.name == p.name || (s.host == p.host && s.port == p.port && s.username == p.username)
             });
             if !exists {
                 p.id = self.next_id();
+                if let Some(alias) = p.jump_alias.take() {
+                    jumps.push((p.id, alias));
+                }
                 self.servers.push(p);
                 added += 1;
             }
         }
+        // ProxyJump : le rebond désigné par son nom, s'il est enregistré.
+        for (id, alias) in jumps {
+            let target = self.servers.iter().find(|s| s.name == alias && s.id != id).map(|s| s.id);
+            if let Some(s) = self.servers.iter_mut().find(|s| s.id == id) {
+                s.jump = target;
+            }
+        }
+        self.resolve_jumps();
         added
+    }
+
+    /// Remplit `jump_via` de chaque serveur d'après `jump` (rebonds en chaîne,
+    /// boucle ou serveur supprimé : chaîne coupée et rebond ignoré).
+    pub fn resolve_jumps(&mut self) {
+        fn chain(id: u64, servers: &[ServerProfile], seen: &mut Vec<u64>) -> Option<Box<ServerProfile>> {
+            if seen.contains(&id) || seen.len() > 8 {
+                return None;
+            }
+            seen.push(id);
+            let mut p = servers.iter().find(|s| s.id == id)?.clone();
+            p.jump_via = match p.jump {
+                Some(next) => Some(chain(next, servers, seen)?),
+                None => None,
+            };
+            Some(Box::new(p))
+        }
+        let snapshot = self.servers.clone();
+        for s in &mut self.servers {
+            s.jump_via = s.jump.and_then(|j| chain(j, &snapshot, &mut vec![s.id]));
+        }
+    }
+
+    /// Serveurs utilisables comme rebond pour `id` (pas lui-même, ni un
+    /// serveur qui passe déjà par lui).
+    pub fn jump_candidates(&self, id: u64) -> Vec<&ServerProfile> {
+        let passes_by = |s: &ServerProfile| {
+            let mut via = s.jump_via.as_deref();
+            while let Some(v) = via {
+                if v.id == id {
+                    return true;
+                }
+                via = v.jump_via.as_deref();
+            }
+            false
+        };
+        self.servers.iter().filter(|s| s.id != id && (id == 0 || !passes_by(s))).collect()
     }
 }
 
 /// Lecture (seule) de `~/.ssh/config` : un profil par alias `Host` sans joker.
 ///
-/// Gère `HostName`, `User`, `Port` et `IdentityFile`. Les blocs `Match`,
+/// Gère `HostName`, `User`, `Port`, `IdentityFile` et `ProxyJump` (vers un
+/// autre alias du fichier ou un serveur déjà enregistré). Les blocs `Match`,
 /// les jokers et `Include` sont ignorés.
 pub fn parse_ssh_config(text: &str) -> Vec<ServerProfile> {
     let mut profiles: Vec<ServerProfile> = Vec::new();
@@ -594,6 +699,15 @@ pub fn parse_ssh_config(text: &str) -> Vec<ServerProfile> {
                 for &i in &current {
                     if profiles[i].key_path.is_none() {
                         profiles[i].key_path = Some(expand_tilde(value));
+                    }
+                }
+            }
+            // Premier rebond de la chaîne (`a,b` : a, qui passe lui-même par b).
+            "proxyjump" => {
+                let first = value.split(',').next().unwrap_or("").trim();
+                for &i in &current {
+                    if profiles[i].jump_alias.is_none() && !first.is_empty() && !first.eq_ignore_ascii_case("none") {
+                        profiles[i].jump_alias = Some(first.to_string());
                     }
                 }
             }
@@ -678,6 +792,60 @@ mod tests {
         // Ancien fichier sans la liste : aucun onglet, réglage par défaut.
         let old: Config = toml::from_str("[settings]\nshow_hidden = true\n").unwrap();
         assert!(old.open_tabs.is_empty() && old.settings.restore_tabs);
+    }
+
+    #[test]
+    fn jump_chains() {
+        let mut c = Config::default();
+        for (id, jump) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(5)), (5, Some(4)), (6, Some(99))] {
+            let mut p = ServerProfile::new(id);
+            p.name = format!("s{id}");
+            p.jump = jump;
+            c.servers.push(p);
+        }
+        c.resolve_jumps();
+        let via = |id: u64| -> Vec<u64> {
+            let mut out = Vec::new();
+            let mut v = c.server(id).unwrap().jump_via.as_deref();
+            while let Some(p) = v {
+                out.push(p.id);
+                v = p.jump_via.as_deref();
+            }
+            out
+        };
+        assert_eq!(via(1), Vec::<u64>::new());
+        assert_eq!(via(3), [2, 1], "chaîne : 3 par 2, lui-même par 1");
+        assert!(via(4).is_empty() && via(5).is_empty(), "boucle : rebond ignoré");
+        assert!(via(6).is_empty(), "rebond supprimé");
+        // 1 ne peut pas passer par 2 ni 3 (qui passent par lui).
+        let ids: Vec<u64> = c.jump_candidates(1).iter().map(|s| s.id).collect();
+        assert_eq!(ids, [4, 5, 6]);
+        // Le rebond résolu n'est pas écrit dans le fichier.
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("jump = 1") && !text.contains("jump_via"), "{text}");
+    }
+
+    #[test]
+    fn ssh_config_proxy_jump() {
+        let text = "Host bastion\n  HostName b.example.org\nHost interne\n  HostName 10.0.0.5\n  ProxyJump bastion,autre\n";
+        let mut c = Config::default();
+        c.import_profiles(parse_ssh_config(text));
+        let bastion = c.servers.iter().find(|s| s.name == "bastion").unwrap().id;
+        let interne = c.servers.iter().find(|s| s.name == "interne").unwrap();
+        assert_eq!(interne.jump, Some(bastion));
+        assert_eq!(interne.jump_via.as_ref().map(|p| p.host.as_str()), Some("b.example.org"));
+    }
+
+    #[test]
+    fn snippet_bytes() {
+        let s = |command: &str, run: bool| Snippet { name: "x".into(), command: command.into(), run };
+        assert_eq!(s("ls -la", true).bytes(b"\r"), b"ls -la\r");
+        assert_eq!(s("ls -la", false).bytes(b"\r"), b"ls -la");
+        assert_eq!(s("cd /tmp\nls\n", true).bytes(b"\r\n"), b"cd /tmp\r\nls\r\n");
+        // Sans exécution : les lignes précédentes sont validées, pas la dernière.
+        assert_eq!(s("cd /tmp\r\nls", false).bytes(b"\r"), b"cd /tmp\rls");
+        let back: Config = toml::from_str("[[snippet]]\nname = \"a\"\ncommand = \"b\"\n").unwrap();
+        assert!(back.snippets[0].run, "exécution par défaut");
     }
 
     #[test]

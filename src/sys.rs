@@ -149,6 +149,21 @@ impl Waker {
     }
 }
 
+/// Deux sockets TCP locales reliées l'une à l'autre (rebond SSH : libssh2
+/// a besoin d'une vraie socket). Vérifie que l'autre bout est bien la
+/// socket créée ici, et non un autre programme arrivé entre-temps.
+pub fn loopback_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let a = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let (b, peer) = listener.accept()?;
+    if peer != a.local_addr()? {
+        return Err(io::Error::other("connexion locale inattendue"));
+    }
+    let _ = a.set_nodelay(true);
+    let _ = b.set_nodelay(true);
+    Ok((a, b))
+}
+
 // ----------------------------------------------------------------------
 // Fichiers
 // ----------------------------------------------------------------------

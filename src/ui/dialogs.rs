@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, Id, Key, RichText, TextEdit, Ui};
 
-use crate::config::{AuthMethod, SerialProfile, ServerProfile, Settings, TERMINAL_FONT_RANGE, TermTheme, local_username};
+use crate::config::{
+    AuthMethod, SerialProfile, ServerProfile, Settings, Snippet, TERMINAL_FONT_RANGE, TermTheme, local_username,
+};
 use crate::fsentry::{self, FileEntry};
 use crate::prompt::{ConflictChoice, HostKeyDecision, PromptKind, PromptReply};
 use crate::serial::{self, BAUD_RATES, LineEnding, PortInfo};
@@ -19,16 +21,19 @@ pub struct ServerForm {
     pub is_new: bool,
     pub port: String,
     pub key: String,
+    /// Serveurs proposés comme rebond (identifiant, nom).
+    pub jumps: Vec<(u64, String)>,
     pub error: Option<String>,
 }
 
 impl ServerForm {
-    pub fn new(profile: ServerProfile, is_new: bool) -> Self {
+    pub fn new(profile: ServerProfile, is_new: bool, jumps: Vec<(u64, String)>) -> Self {
         Self {
             port: profile.port.to_string(),
             key: profile.key_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             profile,
             is_new,
+            jumps,
             error: None,
         }
     }
@@ -358,11 +363,14 @@ pub enum Dialog {
     Serial(Box<SerialForm>),
     DeleteSerial { id: u64, name: String },
     About { config: PathBuf },
+    /// Commandes enregistrées, modifiées dans le dialogue.
+    Snippets(Vec<Snippet>),
 }
 
 pub enum DialogResult {
     Keep,
     Close,
+    SaveSnippets(Vec<Snippet>),
     SaveServer { profile: ServerProfile, connect: bool },
     SavePreferences { editor: String, timeout: u64, check_updates: bool, font_size: f32, theme: TermTheme, restore_tabs: bool },
     DeleteServer(u64),
@@ -614,6 +622,7 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 });
                 r
             }
+            Dialog::Snippets(list) => snippets_form(ui, list),
             Dialog::About { config } => {
                 ui.heading("Oxyterm");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
@@ -637,6 +646,67 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
         DialogResult::Keep if modal.should_close() => DialogResult::Close,
         r => r,
     }
+}
+
+/// Commandes enregistrées : nom, texte, exécution ; ajout et suppression.
+fn snippets_form(ui: &mut Ui, list: &mut Vec<Snippet>) -> DialogResult {
+    ui.heading("Commandes enregistrées");
+    ui.label(
+        RichText::new("Envoyées d'un clic depuis le menu ⚡ des terminaux. Plusieurs lignes : une commande par ligne.")
+            .small()
+            .weak(),
+    );
+    ui.add_space(6.0);
+    let mut remove = None;
+    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+        for (i, s) in list.iter_mut().enumerate() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(TextEdit::singleline(&mut s.name).hint_text("Nom").desired_width(220.0));
+                    ui.checkbox(&mut s.run, "Exécuter (Entrée)")
+                        .on_hover_text("Sinon, le texte est seulement tapé, à compléter avant de valider.");
+                    if ui.button("🗑").on_hover_text("Supprimer cette commande").clicked() {
+                        remove = Some(i);
+                    }
+                });
+                ui.add(
+                    TextEdit::multiline(&mut s.command)
+                        .hint_text("ex. sudo systemctl status nginx")
+                        .code_editor()
+                        .desired_rows(2)
+                        .desired_width(460.0),
+                );
+            });
+        }
+    });
+    if let Some(i) = remove {
+        list.remove(i);
+    }
+    if ui.button("➕ Nouvelle commande").clicked() {
+        list.push(Snippet { name: String::new(), command: String::new(), run: true });
+    }
+    ui.add_space(8.0);
+    let mut r = DialogResult::Keep;
+    ui.horizontal(|ui| {
+        if ui.button("💾 Enregistrer").clicked() {
+            let kept: Vec<Snippet> = list
+                .iter()
+                .filter(|s| !s.command.trim().is_empty())
+                .map(|s| {
+                    let mut s = s.clone();
+                    if s.name.trim().is_empty() {
+                        s.name = s.command.lines().next().unwrap_or("").chars().take(40).collect();
+                    }
+                    s
+                })
+                .collect();
+            r = DialogResult::SaveSnippets(kept);
+        }
+        if ui.button("Annuler").clicked() {
+            r = DialogResult::Close;
+        }
+    });
+    r
 }
 
 fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
@@ -680,6 +750,33 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
             ui.add(TextEdit::singleline(&mut form.key).hint_text("~/.ssh/id_ed25519").desired_width(300.0));
             ui.end_row();
         }
+
+        ui.label("Rebond (ProxyJump)");
+        let jump_name = |id: Option<u64>| match id {
+            None => "Aucun (connexion directe)".to_string(),
+            Some(id) => form.jumps.iter().find(|(j, _)| *j == id).map(|(_, n)| n.clone()).unwrap_or_else(|| "?".into()),
+        };
+        egui::ComboBox::from_id_salt("jump-host")
+            .selected_text(jump_name(p.jump))
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut p.jump, None, jump_name(None));
+                for (id, name) in &form.jumps {
+                    ui.selectable_value(&mut p.jump, Some(*id), format!("🖧 {name}"));
+                }
+            })
+            .response
+            .on_hover_text("Serveur enregistré par lequel passer pour joindre celui-ci (bastion).");
+        ui.end_row();
+
+        ui.label("Agent SSH");
+        let agent_tip = "Les programmes lancés dans le terminal sur ce serveur (git, ssh…) utilisent les clés de \
+            l'agent de cet ordinateur, sans les copier. N'activez cela que pour des serveurs de confiance : \
+            leur administrateur pourrait s'en servir pendant la session.";
+        ui.add_enabled(cfg!(unix), egui::Checkbox::new(&mut p.forward_agent, "Transférer l'agent au terminal (ssh -A)"))
+            .on_hover_text(agent_tip)
+            .on_disabled_hover_text("Pas encore disponible sous Windows.");
+        ui.end_row();
 
         ui.label("Dossier distant");
         ui.add(TextEdit::singleline(&mut p.remote_dir).hint_text("dossier personnel").desired_width(300.0));

@@ -53,6 +53,8 @@ pub struct SerialOutput {
     /// « 💾 » : enregistrer les réglages (dans la configuration de l'onglet
     /// ou dans une nouvelle).
     pub save: bool,
+    /// Ouvrir la gestion des commandes enregistrées.
+    pub manage_snippets: bool,
 }
 
 impl SerialTab {
@@ -333,6 +335,8 @@ impl SerialTab {
             out.connected = Some(self.settings.clone());
         }
 
+        // Commande enregistrée choisie dans le menu ⚡ (envoyée comme une saisie).
+        let mut snippet: Option<Vec<u8>> = None;
         // Ligne 2 : lignes de contrôle, saisie, outils.
         ui.horizontal(|ui| {
             ui.add_enabled_ui(open, |ui| {
@@ -389,6 +393,15 @@ impl SerialTab {
             if ui.button("🗑 Effacer").clicked() {
                 self.term.clear();
             }
+            match super::snippets::menu(ui, false, true, self.settings.enter.bytes()) {
+                Some(super::snippets::Pick::Send(bytes)) if open => {
+                    snippet = Some(bytes);
+                    self.term.grab_focus();
+                }
+                Some(super::snippets::Pick::Send(_)) => out.flash = Some(("Port fermé : connectez-vous d'abord.".into(), true)),
+                Some(super::snippets::Pick::Manage) => out.manage_snippets = true,
+                None => {}
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (c, r) = self.term.size();
                 ui.weak(format!("{c}×{r}")).on_hover_text(
@@ -405,7 +418,8 @@ impl SerialTab {
         }
         ui.add_space(2.0);
 
-        let typed = self.term.show(ui, KeyOpts { enter: self.settings.enter.bytes(), ctrl_v_pastes: true });
+        let mut typed = self.term.show(ui, KeyOpts { enter: self.settings.enter.bytes(), ctrl_v_pastes: true });
+        typed.extend(snippet.unwrap_or_default());
         if !typed.is_empty() {
             if self.settings.local_echo && open {
                 let echo: Vec<u8> = String::from_utf8_lossy(&typed)

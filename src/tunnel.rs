@@ -1108,6 +1108,50 @@ fn pump(c: &mut Conn, sess: &Session) -> Result<(bool, u64, u64), String> {
     Ok((progress, up, down))
 }
 
+/// Rebond SSH (ProxyJump) : relaie les données entre `local` (une socket
+/// locale dont l'autre bout porte la session SSH vers la cible) et `chan`
+/// (canal direct-tcpip ouvert sur le serveur de rebond), jusqu'à la fin de
+/// l'un des deux. Possède la session de rebond, fermée en sortant.
+pub(crate) fn relay(sess: Session, chan: Channel, local: TcpStream) {
+    sess.set_blocking(false);
+    if local.set_nonblocking(true).is_err() {
+        return;
+    }
+    let peer = local.peer_addr().unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let mut c = Conn::new(0, local, peer, false);
+    c.chan = Some(chan);
+    let mut next_keepalive = Instant::now();
+    // Arrêt à la perte de la session de rebond (erreur de `pump`).
+    while let Ok((progress, _, _)) = pump(&mut c, &sess) {
+        if c.finished() {
+            break;
+        }
+        // Le rebond reste ouvert même sans trafic (ClientAliveInterval).
+        if Instant::now() >= next_keepalive {
+            let secs = sess.keepalive_send().unwrap_or(15).clamp(5, 60);
+            next_keepalive = Instant::now() + Duration::from_secs(secs as u64);
+        }
+        if !progress {
+            let mut sess_ev = sys::IN;
+            if outbound_blocked(&sess) {
+                sess_ev |= sys::OUT;
+            }
+            let mut tcp_ev = if c.wants_tcp_read() { sys::IN } else { 0 };
+            if !c.to_tcp.is_empty() {
+                tcp_ev |= sys::OUT;
+            }
+            sys::poll(
+                &mut [sys::PollFd::new(sys::raw(&sess), sess_ev), sys::PollFd::new(sys::raw(&c.tcp), tcp_ev)],
+                1000,
+            );
+        }
+    }
+    if let Some(mut ch) = c.chan.take() {
+        let _ = ch.close();
+    }
+    let _ = sess.disconnect(None, "fin du rebond", None);
+}
+
 // ----------------------------------------------------------------------
 // SOCKS 4a / 5 (sans authentification, commande CONNECT seulement)
 // ----------------------------------------------------------------------

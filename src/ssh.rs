@@ -4,7 +4,7 @@
 use std::fs;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -35,6 +35,8 @@ pub struct ConnectParams {
 #[derive(Default)]
 pub struct AuthCache {
     inner: Mutex<AuthCacheInner>,
+    /// Celui du serveur de rebond (ProxyJump), partagé de la même façon.
+    jump: OnceLock<Arc<AuthCache>>,
 }
 
 #[derive(Default)]
@@ -47,6 +49,9 @@ struct AuthCacheInner {
 impl AuthCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, AuthCacheInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn jump(&self) -> Arc<AuthCache> {
+        self.jump.get_or_init(Default::default).clone()
     }
     pub fn password(&self) -> Option<String> {
         self.lock().password.clone()
@@ -100,30 +105,10 @@ pub fn connect_session(params: &ConnectParams, cache: &AuthCache, prompter: &dyn
     }
     let user = prof.effective_user();
 
-    prompter.status(&format!("Résolution de {host}…"));
-    let addrs: Vec<SocketAddr> = (host, prof.port)
-        .to_socket_addrs()
-        .with_context(|| format!("Impossible de résoudre le nom « {host} »"))?
-        .collect();
-    prompter.status(&format!("Connexion à {host}:{}…", prof.port));
-    let mut last_err = None;
-    let mut tcp = None;
-    for addr in &addrs {
-        match TcpStream::connect_timeout(addr, params.connect_timeout) {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let tcp = tcp.ok_or_else(|| {
-        anyhow!(
-            "Connexion TCP impossible vers {host}:{} : {}",
-            prof.port,
-            last_err.map(|e| e.to_string()).unwrap_or_else(|| "aucune adresse".into())
-        )
-    })?;
+    let tcp = match &prof.jump_via {
+        Some(jump) => connect_via_jump(jump, host, prof.port, params, cache, prompter)?,
+        None => connect_tcp(host, prof.port, params, prompter)?,
+    };
     tcp.set_nodelay(true).ok();
 
     // Charge known_hosts avant la négociation pour privilégier les types de
@@ -146,6 +131,60 @@ pub fn connect_session(params: &ConnectParams, cache: &AuthCache, prompter: &dyn
     sess.set_keepalive(true, 30);
     sess.set_timeout(params.op_timeout.as_millis().min(u32::MAX as u128) as u32);
     Ok(sess)
+}
+
+/// Connexion TCP directe au serveur.
+fn connect_tcp(host: &str, port: u16, params: &ConnectParams, prompter: &dyn Prompter) -> Result<TcpStream> {
+    prompter.status(&format!("Résolution de {host}…"));
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("Impossible de résoudre le nom « {host} »"))?
+        .collect();
+    prompter.status(&format!("Connexion à {host}:{port}…"));
+    let mut last_err = None;
+    let mut tcp = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, params.connect_timeout) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    tcp.ok_or_else(|| {
+        anyhow!(
+            "Connexion TCP impossible vers {host}:{port} : {}",
+            last_err.map(|e| e.to_string()).unwrap_or_else(|| "aucune adresse".into())
+        )
+    })
+}
+
+/// Rebond (ProxyJump) : connexion au serveur intermédiaire, canal vers
+/// `host:port` ouvert par lui, relayé jusqu'à une socket locale. La session
+/// SSH vers la cible passe par cette socket.
+fn connect_via_jump(
+    jump: &ServerProfile,
+    host: &str,
+    port: u16,
+    params: &ConnectParams,
+    cache: &AuthCache,
+    prompter: &dyn Prompter,
+) -> Result<TcpStream> {
+    let name = jump.display_name();
+    prompter.status(&format!("Rebond par {name}…"));
+    let jump_params = ConnectParams { profile: jump.clone(), ..params.clone() };
+    let jump_sess = connect_session(&jump_params, &cache.jump(), prompter).with_context(|| format!("Rebond par {name}"))?;
+    prompter.status(&format!("Canal vers {host}:{port} par {name}…"));
+    let chan = jump_sess
+        .channel_direct_tcpip(host, port, None)
+        .map_err(|e| anyhow!("Le rebond {name} n'a pas pu joindre {host}:{port} : {}", describe(&e)))?;
+    let (inner, outer) = crate::sys::loopback_pair().context("Paire de sockets locale du rebond")?;
+    std::thread::Builder::new()
+        .name(format!("rebond-{name}"))
+        .spawn(move || crate::tunnel::relay(jump_sess, chan, inner))
+        .context("Lancement du relais du rebond")?;
+    Ok(outer)
 }
 
 fn verify_host_key(

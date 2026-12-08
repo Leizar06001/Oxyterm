@@ -3,6 +3,7 @@
 mod dialogs;
 mod home;
 mod pane;
+mod snippets;
 mod split;
 mod screenshot;
 mod serial_tab;
@@ -231,6 +232,7 @@ impl OxyApp {
             }
         }
         TermPrefs { font_size: app.config.settings.terminal_font_size, theme: app.config.settings.terminal_theme }.set(&ctx);
+        snippets::set(&ctx, &app.config.snippets);
         if app.config.settings.restore_tabs {
             app.restore_tabs();
         }
@@ -267,6 +269,8 @@ impl OxyApp {
     }
 
     fn save_config(&mut self) {
+        // Serveurs ajoutés, modifiés ou supprimés : rebonds à jour.
+        self.config.resolve_jumps();
         if let Err(e) = self.config.save(&self.config_path) {
             self.set_flash(format!("Enregistrement impossible : {e:#}"), true);
         }
@@ -495,6 +499,26 @@ impl OxyApp {
         self.show_console(self.consoles.len() - 1);
     }
 
+    /// Tous les terminaux (onglets et terminaux à côté des fichiers).
+    fn terminals_mut(&mut self) -> impl Iterator<Item = &mut TermTab> {
+        let consoles = self.consoles.iter_mut().filter_map(|c| match c {
+            Console::Shell(t) => Some(t),
+            Console::Serial(_) => None,
+        });
+        consoles.chain(self.tabs.iter_mut().filter_map(|t| t.term.as_mut()))
+    }
+
+    /// Envoi simultané : la saisie d'un terminal part aussi dans les autres
+    /// terminaux marqués.
+    fn broadcast_input(&mut self, source: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        for t in self.terminals_mut().filter(|t| t.broadcast && t.id != source) {
+            t.send_input(data);
+        }
+    }
+
     fn close_console(&mut self, idx: usize) {
         if idx >= self.consoles.len() {
             return;
@@ -683,6 +707,18 @@ impl OxyApp {
                     self.open_terminal(TermTarget::Local);
                     ui.close();
                 }
+                let all = self.terminals_mut().count();
+                let on = self.terminals_mut().filter(|t| t.broadcast).count();
+                let mut every = all > 0 && on == all;
+                if ui
+                    .add_enabled(all > 1, egui::Checkbox::new(&mut every, "📡 Envoi simultané dans tous les terminaux"))
+                    .on_hover_text("Ce que vous tapez dans un terminal part dans tous les terminaux ouverts.")
+                    .changed()
+                {
+                    for t in self.terminals_mut() {
+                        t.broadcast = every;
+                    }
+                }
                 if ui.button("🔌 Terminal série (derniers réglages)").clicked() {
                     self.open_serial();
                     ui.close();
@@ -725,6 +761,12 @@ impl OxyApp {
         });
     }
 
+    /// Formulaire d'un serveur, avec les rebonds possibles pour lui.
+    fn server_form(&self, profile: ServerProfile, is_new: bool) -> Box<ServerForm> {
+        let jumps = self.config.jump_candidates(profile.id).into_iter().map(|s| (s.id, s.display_name())).collect();
+        Box::new(ServerForm::new(profile, is_new, jumps))
+    }
+
     fn handle_server_action(&mut self, action: ServerAction) {
         match action {
             ServerAction::Connect(id) => self.launch(Launch::Files(id)),
@@ -736,14 +778,14 @@ impl OxyApp {
             }
             ServerAction::Edit(id) => {
                 if let Some(p) = self.config.server(id).cloned() {
-                    self.dialog = Some(Dialog::EditServer(Box::new(ServerForm::new(p, false))));
+                    self.dialog = Some(Dialog::EditServer(self.server_form(p, false)));
                 }
             }
             ServerAction::Duplicate(id) => {
                 if let Some(mut p) = self.config.server(id).cloned() {
                     p.id = self.config.next_id();
                     p.name = format!("{} (copie)", p.display_name());
-                    self.dialog = Some(Dialog::EditServer(Box::new(ServerForm::new(p, true))));
+                    self.dialog = Some(Dialog::EditServer(self.server_form(p, true)));
                 }
             }
             ServerAction::Delete(id) => {
@@ -753,7 +795,7 @@ impl OxyApp {
             }
             ServerAction::New => {
                 let p = ServerProfile::new(self.config.next_id());
-                self.dialog = Some(Dialog::EditServer(Box::new(ServerForm::new(p, true))));
+                self.dialog = Some(Dialog::EditServer(self.server_form(p, true)));
             }
             ServerAction::Import => self.import_ssh_config(),
             ServerAction::NewTunnel(id) => {
@@ -1243,6 +1285,9 @@ impl OxyApp {
                 if let Some((msg, err)) = out.flash {
                     self.set_flash(msg, err);
                 }
+                if out.manage_snippets {
+                    self.dialog = Some(Dialog::Snippets(self.config.snippets.clone()));
+                }
                 if out.save {
                     match profile.and_then(|(id, _)| self.config.serial_profiles.iter_mut().find(|p| p.id == id)) {
                         Some(p) => {
@@ -1259,7 +1304,12 @@ impl OxyApp {
                 }
             }
             Console::Shell(t) => {
+                let source = t.id;
                 let out = t.show(ui, None);
+                self.broadcast_input(source, &out.broadcast);
+                if out.manage_snippets {
+                    self.dialog = Some(Dialog::Snippets(self.config.snippets.clone()));
+                }
                 if let Some((msg, err)) = out.flash {
                     self.set_flash(msg, err);
                 }
@@ -1380,9 +1430,14 @@ impl OxyApp {
         let current = tab.term_end;
         let Some(term) = tab.term.as_mut() else { return };
         let opts = term_tab::EmbedOpts { targets: &targets, current, cd_dir, position };
+        let source = term.id;
         let out = term.show(ui, Some(opts));
         if out.restarted {
             tab.terminal_restarted();
+        }
+        self.broadcast_input(source, &out.broadcast);
+        if out.manage_snippets {
+            self.dialog = Some(Dialog::Snippets(self.config.snippets.clone()));
         }
         if let Some((msg, err)) = out.flash {
             self.set_flash(msg, err);
@@ -1510,8 +1565,9 @@ impl OxyApp {
                 }
                 self.selected_server = Some(profile.id);
                 self.save_config();
-                if connect {
-                    self.open_session(profile);
+                // Profil relu : rebond résolu par l'enregistrement.
+                if connect && let Some(p) = self.config.server(profile.id).cloned() {
+                    self.open_session(p);
                 }
             }
             DialogResult::SavePreferences { editor, timeout, check_updates, font_size, theme, restore_tabs } => {
@@ -1585,6 +1641,12 @@ impl OxyApp {
                     }
                 }
                 self.save_config();
+            }
+            DialogResult::SaveSnippets(list) => {
+                self.config.snippets = list;
+                snippets::set(ctx, &self.config.snippets);
+                self.save_config();
+                self.set_flash("Commandes enregistrées", false);
             }
             DialogResult::Quit => {
                 self.quit_confirmed = true;
@@ -1853,6 +1915,11 @@ impl eframe::App for OxyApp {
                     let shells = self.consoles.iter().filter(|c| matches!(c, Console::Shell(t) if t.is_running())).count();
                     if shells > 0 {
                         text.push_str(&format!(" · {shells} terminal(aux)"));
+                    }
+                    let broadcast = self.consoles.iter().filter(|c| matches!(c, Console::Shell(t) if t.broadcast)).count()
+                        + self.tabs.iter().filter(|t| t.term.as_ref().is_some_and(|t| t.broadcast)).count();
+                    if broadcast > 1 {
+                        text.push_str(&format!(" · 📡 envoi simultané dans {broadcast} terminaux"));
                     }
                     ui.weak(text);
                 }

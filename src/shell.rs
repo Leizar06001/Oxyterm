@@ -242,11 +242,13 @@ fn run_ssh(params: &ConnectParams, auth: &AuthCache, cols: u16, rows: u16, ctx: 
     // stderr mêlé à stdout (sinon des données non lues bloqueraient le canal).
     ch.handle_extended_data(ExtendedData::Merge).map_err(setup)?;
     ch.request_pty("xterm-256color", None, Some((cols as u32, rows as u32, 0, 0))).map_err(setup)?;
+    let mut agent = start_agent_forwarding(&sess, &mut ch, params, ctx);
     ch.shell().map_err(setup)?;
     ctx.send(ShellEvent::Started);
     sess.set_blocking(false);
 
-    let result = ssh_loop(&sess, &mut ch, (cols, rows), ctx);
+    let result = ssh_loop(&sess, &mut ch, (cols, rows), ctx, &mut agent);
+    drop(agent);
 
     sess.set_blocking(true);
     sess.set_timeout(1500);
@@ -255,7 +257,66 @@ fn run_ssh(params: &ConnectParams, auth: &AuthCache, cols: u16, rows: u16, ctx: 
     result
 }
 
-fn ssh_loop(sess: &Session, ch: &mut ssh2::Channel, size: (u16, u16), ctx: &Ctx) -> Result<Option<String>, String> {
+/// Transfert de l'agent SSH, si le profil le demande et qu'un agent local
+/// existe. Un refus du serveur est signalé dans le terminal, sans plus.
+#[cfg(unix)]
+fn start_agent_forwarding(
+    sess: &Session,
+    ch: &mut ssh2::Channel,
+    params: &ConnectParams,
+    ctx: &Ctx,
+) -> Option<crate::agent_fwd::AgentForward> {
+    if !params.profile.forward_agent {
+        return None;
+    }
+    let note = |m: &str| {
+        let _ = ctx.events.send(ShellEvent::Data(format!("\x1b[33m[{m}]\x1b[0m\r\n").into_bytes()));
+    };
+    if crate::agent_fwd::agent_socket().is_none() {
+        note("Agent SSH non transféré : aucun agent sur cet ordinateur (SSH_AUTH_SOCK)");
+        return None;
+    }
+    let agent = crate::agent_fwd::AgentForward::install(sess);
+    match ch.request_auth_agent_forwarding() {
+        Ok(()) => Some(agent),
+        Err(e) => {
+            note(&format!("Le serveur refuse le transfert de l'agent ({})", ssh::describe(&e)));
+            None
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn start_agent_forwarding(_: &Session, _: &mut ssh2::Channel, _: &ConnectParams, _: &Ctx) -> Option<NoAgent> {
+    None
+}
+
+/// Windows : pas de transfert d'agent.
+#[cfg(not(unix))]
+struct NoAgent;
+
+#[cfg(not(unix))]
+impl NoAgent {
+    fn pump(&mut self) -> bool {
+        false
+    }
+    fn poll_fds(&self) -> Vec<sys::PollFd> {
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
+type Agent = crate::agent_fwd::AgentForward;
+#[cfg(not(unix))]
+type Agent = NoAgent;
+
+fn ssh_loop(
+    sess: &Session,
+    ch: &mut ssh2::Channel,
+    size: (u16, u16),
+    ctx: &Ctx,
+    agent: &mut Option<Agent>,
+) -> Result<Option<String>, String> {
     let mut out: Vec<u8> = Vec::new();
     // Longueur d'une écriture interrompue : à rappeler à l'identique.
     let mut inflight: Option<usize> = None;
@@ -331,13 +392,21 @@ fn ssh_loop(sess: &Session, ch: &mut ssh2::Channel, size: (u16, u16), ctx: &Ctx)
             }
         }
 
+        if let Some(a) = agent.as_mut() {
+            progress |= a.pump();
+        }
+
         if !progress {
             let mut ev = if held.is_none() { sys::IN } else { 0 };
             if matches!(sess.block_directions(), BlockDirections::Outbound | BlockDirections::Both) {
                 ev |= sys::OUT;
             }
             let timeout = if held.is_some() { 10 } else { 1000 };
-            sys::poll(&mut [sys::PollFd::new(sys::raw(sess), ev), sys::PollFd::new(ctx.wake.raw(), sys::IN)], timeout);
+            let mut fds = vec![sys::PollFd::new(sys::raw(sess), ev), sys::PollFd::new(ctx.wake.raw(), sys::IN)];
+            if let Some(a) = agent.as_ref() {
+                fds.extend(a.poll_fds());
+            }
+            sys::poll(&mut fds, timeout);
         }
     }
 }

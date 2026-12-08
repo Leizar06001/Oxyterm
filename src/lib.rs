@@ -1,5 +1,7 @@
 //! Oxyterm : client SSH/SFTP graphique.
 
+#[cfg(unix)]
+pub mod agent_fwd;
 pub mod config;
 pub mod edit;
 pub mod fsentry;

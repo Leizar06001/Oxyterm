@@ -358,7 +358,9 @@ src/
 ├── session.rs     thread de navigation (une connexion par volet distant)
 ├── transfer.rs    file de transferts (thread dédié, une connexion par serveur concerné)
 ├── edit.rs        édition à distance : copie locale, surveillance, renvoi
-├── tunnel.rs      tunnels SSH : un thread et une connexion par tunnel, boucle non bloquante
+├── tunnel.rs      tunnels SSH : un thread et une connexion par tunnel, boucle non bloquante ;
+│                  relais des rebonds (ProxyJump)
+├── agent_fwd.rs   transfert de l'agent SSH vers le terminal (macOS, Linux)
 ├── shell.rs       terminaux : shell distant (canal SSH avec pty) ou local (pseudo-terminal)
 ├── serial.rs      ports série : détection, réglages, thread de lecture et d'écriture
 ├── prompt.rs      questions des threads réseau vers l'interface
