@@ -14,7 +14,14 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   ports détectés, avec une pastille verte quand l'appareil est branché) et « Tunnels » (état,
   démarrage et arrêt d'un clic). Chacun a sa recherche et son menu contextuel.
 - **Gestionnaire de serveurs** : ajout, modification, duplication, suppression, groupes, recherche.
-  Import en lecture seule des hôtes de `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`).
+  Import en lecture seule des hôtes de `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`,
+  `ProxyJump`).
+- **Rebond (ProxyJump)** : un serveur peut passer par un autre serveur enregistré (bastion), choisi
+  dans sa fiche ; les rebonds s'enchaînent (A par B, B par C). Fichiers, transferts, terminal et
+  tunnels passent tous par le rebond ; ses identifiants ne sont demandés qu'une fois par onglet.
+- **Transfert de l'agent SSH** (`ssh -A`, option de la fiche du serveur, macOS et Linux) : dans le
+  terminal, `git`, `ssh`… utilisent les clés de l'agent de cet ordinateur sans qu'elles le
+  quittent. À réserver aux serveurs de confiance.
 - **Connexion rapide** : `utilisateur@hôte:port` dans la barre du haut ou sur l'accueil.
 - **Onglets** : clic du milieu pour fermer, clic droit pour reconnecter, dupliquer ou fermer les
   autres ; Ctrl+Tab et Ctrl+Maj+Tab pour passer de l'un à l'autre. Les onglets ouverts à la
@@ -90,6 +97,10 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
     ou clic droit → Rechercher ; Entrée pour le résultat plus ancien, Maj+Entrée plus récent ;
   - liens : Cmd/Ctrl + clic ouvre une adresse `http(s)://` ou un lien OSC 8 (soulignés au survol
     avec Cmd/Ctrl) ;
+  - ⚡ commandes enregistrées (aussi dans le terminal série) : envoyées d'un clic, exécutées ou
+    seulement tapées, une par ligne ; « Gérer les commandes… » les modifie ;
+  - 📡 envoi simultané : ce qui est tapé dans un terminal marqué part aussi dans tous les autres
+    terminaux marqués (Outils : tous à la fois) ; la barre d'état le signale ;
   - « Relancer » (ou Entrée une fois la session terminée) rouvre une session sans redemander le
     mot de passe ; « Fichiers » ouvre le même serveur dans un onglet SFTP ;
   - si l'affichage ne suit pas (un `cat` énorme), le serveur est freiné au lieu de remplir la
@@ -270,6 +281,14 @@ auth = "auto"                  # auto | agent | key | password
 key_path = "/home/moi/.ssh/id_ed25519"
 remote_dir = "/var/www"        # facultatif (défaut : dossier personnel)
 local_dir = "~/projets"        # facultatif
+jump = 2                       # facultatif : rebond par le serveur 2 (ProxyJump)
+forward_agent = true           # facultatif : transfert de l'agent SSH au terminal
+bookmarks = ["/var/www", "/etc/nginx"]
+
+[[snippet]]
+name = "Espace disque"
+command = "df -h"
+run = true                     # false : tapée sans être validée
 
 [[tunnel]]
 id = 1
