@@ -1059,7 +1059,7 @@ mod tests {
         // Terminal : sans serveur, seule cette machine est proposée, et `cd`
         // vise le volet local actif. (Aucun shell n'est lancé ici.)
         assert_eq!(tab.default_terminal_target(), None);
-        assert_eq!(tab.terminal_targets().iter().map(|t| t.0).collect::<Vec<_>>(), [None][..usize::from(cfg!(unix))]);
+        assert_eq!(tab.terminal_targets().iter().map(|t| t.0).collect::<Vec<_>>(), [None][..usize::from(crate::shell::LOCAL_AVAILABLE)]);
         tab.active_side = Side::Right;
         assert_eq!(tab.terminal_dir().as_deref(), b.to_str());
         let _ = std::fs::remove_dir_all(&base);
