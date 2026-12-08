@@ -13,4 +13,5 @@ pub mod ssh;
 pub mod sys;
 pub mod transfer;
 pub mod tunnel;
+pub mod update;
 pub mod ui;

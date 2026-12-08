@@ -28,8 +28,9 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
 - **Deux volets côte à côte**, chacun affichant cet ordinateur ou n'importe quel serveur
   (liste en haut du volet, ou clic droit sur un serveur → « Afficher dans le volet gauche / droit ») :
   - barre de chemin éditable, dossier parent, dossier personnel, actualisation ;
-  - colonnes triables (nom, taille, date, droits) ; dans un volet étroit, les colonnes
-    secondaires s'effacent au lieu d'élargir le volet ;
+  - colonnes triables (nom, taille, date, droits), redimensionnables sauf « Nom » qui prend la
+    place restante ; dans un volet étroit, toutes les colonnes restent et la liste défile
+    horizontalement (Maj + molette, ou glisser à deux doigts sur un pavé tactile) ;
   - la poignée entre les volets se glisse (les proportions sont gardées quand la fenêtre change) ;
     un double-clic redonne des parts égales ;
   - sélection multiple (Ctrl / Maj), filtre, affichage ou non des fichiers cachés ;
@@ -104,6 +105,13 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   Il faut appartenir au groupe `dialout` (`sudo usermod -aG dialout $USER`, puis rouvrir la
   session). À l'ouverture du port, Linux active DTR : beaucoup de cartes Arduino et ESP32
   redémarrent alors, comme avec tout autre logiciel de terminal.
+- **Mises à jour** : au lancement (puis une fois par jour), Oxyterm regarde sur GitHub si une
+  version plus récente est publiée ; si oui, un bouton « ⬆ Oxyterm X.Y.Z » apparaît dans la barre
+  de menus. « Télécharger et installer » récupère le fichier de cette plateforme, vérifie son
+  empreinte SHA-256 et remplace le programme (ou `Oxyterm.app` sous macOS) ; « Redémarrer
+  maintenant » lance la nouvelle version. Aide → « Rechercher les mises à jour… » vérifie à la
+  demande ; la vérification au lancement se désactive dans Fichier → Préférences. Le programme
+  doit pouvoir écrire dans son propre dossier (sinon, la page de la version est proposée).
 
 > Pourquoi SFTP plutôt que SCP ? SCP ne sait ni lister un dossier, ni renommer, ni supprimer.
 > SFTP, le sous-système de fichiers de SSH (activé par défaut sur OpenSSH), fait tout cela et
@@ -124,8 +132,16 @@ Installation dans `~/.cargo/bin` : `cargo install --path .`
 
 ### Windows et macOS
 
-Le même code compile sous Windows (libssh2 y utilise la cryptographie du système, sans OpenSSL)
-et sous macOS (OpenSSL de Homebrew : `brew install openssl@3`) : `cargo build --release`.
+Le même code compile sous Windows (libssh2 y utilise la cryptographie du système, sans OpenSSL) :
+`cargo build --release`.
+
+Sous macOS, `./macos/build-app.sh` compile et produit l'application `target/release/Oxyterm.app`
+et une image disque `target/release/Oxyterm-<version>-macos-<arch>.dmg` (glisser l'application
+dans « Applications »). OpenSSL est compilé avec le programme : rien à installer avec Homebrew,
+l'application fonctionne seule à partir de macOS 11. Elle est signée « ad hoc », sans compte
+développeur Apple : au premier lancement d'une copie téléchargée, macOS la bloque. L'ouvrir par
+clic droit → « Ouvrir », ou Réglages Système → Confidentialité et sécurité → « Ouvrir quand même ».
+
 Ces versions sont compilées à chaque push mais n'ont pas encore été essayées en usage réel.
 Limites connues :
 
@@ -136,10 +152,31 @@ Limites connues :
 ### Intégration continue
 
 `.github/workflows/ci.yml` s'exécute à chaque push : sous Linux clippy, tous les tests (avec un
-`sshd` installé pour l'occasion) et la compilation ; sous Windows et macOS la compilation. Les
-exécutables sont téléchargeables depuis la page de l'exécution, rubrique « Artifacts ». Ils
-utilisent les bibliothèques du système : la version Linux demande une distribution récente
-(glibc, OpenSSL 3, libssh2), la version macOS demande `openssl@3` de Homebrew.
+`sshd` installé pour l'occasion) et la compilation ; sous Windows la compilation ; sous macOS
+l'application et son image disque (`./macos/build-app.sh`). Les exécutables sont téléchargeables
+depuis la page de l'exécution, rubrique « Artifacts ». La version Linux utilise les bibliothèques
+du système et demande une distribution récente (glibc, OpenSSL 3, libssh2) ; la version macOS
+est une image disque contenant `Oxyterm.app`, qui n'a besoin de rien d'autre.
+
+### Publier une version
+
+1. Changer `version` dans `Cargo.toml` (par exemple `0.2.0`), puis commit.
+2. `git tag v0.2.0 && git push origin v0.2.0`
+
+La CI compile les trois plateformes puis crée la version GitHub « Oxyterm 0.2.0 » (notes générées
+à partir des commits) avec :
+
+| Fichier | Contenu |
+|---|---|
+| `oxyterm-linux-x86_64` | exécutable Linux |
+| `oxyterm-windows-x86_64.exe` | exécutable Windows |
+| `Oxyterm-0.2.0-macos-arm64.dmg` | image disque macOS, pour une première installation |
+| `Oxyterm-macos-arm64.zip` | `Oxyterm.app` zippée, pour la mise à jour intégrée |
+| `SHA256SUMS` | empreintes des fichiers |
+
+La publication échoue si le tag ne correspond pas à la version de `Cargo.toml`. Les programmes
+déjà installés la proposent dès leur prochaine vérification. La mise à jour intégrée cherche ces
+noms de fichiers (`src/update.rs`) : les changer des deux côtés à la fois.
 
 ## Utilisation
 
@@ -190,6 +227,7 @@ conflict_policy = "ask"        # ask | overwrite | skip | overwrite_if_different
 connect_timeout_secs = 15
 editor = "code -n"             # vide : application par défaut (xdg-open)
 terminal_position = "right"    # right | bottom : terminal à côté des fichiers
+check_updates = true           # recherche d'une nouvelle version sur GitHub au lancement
 # known_hosts = "/chemin/vers/known_hosts"   # défaut : ~/.ssh/known_hosts
 
 [[server]]
@@ -296,11 +334,13 @@ src/
 ├── secrets.rs     mots de passe mémorisés dans le trousseau du système
 ├── sys.rs         ce qui dépend du système : poll / WSAPoll, réveil des threads, droits
 ├── fsentry.rs     entrées de fichiers, tri, formatage
+├── update.rs      mises à jour : dernière version sur GitHub, téléchargement, remplacement
 └── ui/            interface egui : accueil, liste de gauche, onglets, volets, dialogues,
                    terminal, tunnels, partage redimensionnable des zones
 ```
 
-L'interface ne fait jamais d'appel réseau. Elle envoie des commandes aux threads SSH par des
+L'interface ne fait jamais d'appel réseau (la recherche et le téléchargement des mises à jour
+passent aussi par un thread). Elle envoie des commandes aux threads SSH par des
 canaux et reçoit leurs événements : listages, erreurs, questions comme un mot de passe, une clé
 d'hôte ou un conflit.
 

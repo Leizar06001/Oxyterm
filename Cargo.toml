@@ -32,9 +32,18 @@ serialport = { version = "4.10", default-features = false }
 alacritty_terminal = "0.26"
 # Trousseau du système (Secret Service, Trousseau macOS, Gestionnaire d'identification Windows).
 keyring = "4"
+# Mises à jour : client HTTPS (TLS du système) pour l'API GitHub, empreintes SHA-256.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "json"] }
+serde_json = "1"
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# macOS : OpenSSL compilé avec le programme (liaison statique), pour que
+# l'application fonctionne sans OpenSSL de Homebrew.
+[target.'cfg(target_os = "macos")'.dependencies]
+ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

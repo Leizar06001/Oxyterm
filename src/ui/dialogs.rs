@@ -322,12 +322,18 @@ fn serial_form(ui: &mut Ui, f: &mut SerialForm) -> DialogResult {
 pub struct PrefsForm {
     pub editor: String,
     pub timeout: String,
+    pub check_updates: bool,
     pub error: Option<String>,
 }
 
 impl PrefsForm {
     pub fn new(settings: &Settings) -> Self {
-        Self { editor: settings.editor.clone(), timeout: settings.connect_timeout_secs.to_string(), error: None }
+        Self {
+            editor: settings.editor.clone(),
+            timeout: settings.connect_timeout_secs.to_string(),
+            check_updates: settings.check_updates,
+            error: None,
+        }
     }
 }
 
@@ -352,7 +358,7 @@ pub enum DialogResult {
     Keep,
     Close,
     SaveServer { profile: ServerProfile, connect: bool },
-    SavePreferences { editor: String, timeout: u64 },
+    SavePreferences { editor: String, timeout: u64, check_updates: bool },
     DeleteServer(u64),
     Mkdir { tab: u64, side: Side, path: PathBuf },
     Rename { tab: u64, side: Side, from: PathBuf, to: PathBuf },
@@ -521,6 +527,9 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                     ui.label("Délai de connexion (s)");
                     ui.add(TextEdit::singleline(&mut form.timeout).desired_width(60.0));
                     ui.end_row();
+                    ui.label("Mises à jour");
+                    ui.checkbox(&mut form.check_updates, "Rechercher une nouvelle version au lancement (sur GitHub)");
+                    ui.end_row();
                 });
                 if let Some(err) = &form.error {
                     ui.colored_label(ui.visuals().error_fg_color, err);
@@ -531,7 +540,11 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                     if ui.button("Enregistrer").clicked() {
                         match form.timeout.trim().parse::<u64>() {
                             Ok(t) if (1..=600).contains(&t) => {
-                                r = DialogResult::SavePreferences { editor: form.editor.trim().to_string(), timeout: t };
+                                r = DialogResult::SavePreferences {
+                                    editor: form.editor.trim().to_string(),
+                                    timeout: t,
+                                    check_updates: form.check_updates,
+                                };
                             }
                             _ => form.error = Some("Délai : nombre de secondes entre 1 et 600.".into()),
                         }

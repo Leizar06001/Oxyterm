@@ -11,6 +11,7 @@ mod tab;
 mod term_tab;
 mod terminal;
 mod tunnels;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -159,6 +160,9 @@ pub struct OxyApp {
     notify: Notify,
     /// Résultats des opérations sur le trousseau (faites hors de l'interface).
     secret_results: (Sender<Flash>, Receiver<Flash>),
+    updater: update::Updater,
+    /// Nouvelle version à lancer à la fermeture (redémarrage après mise à jour).
+    relaunch: Option<crate::update::Relaunch>,
     debug: DebugOpts,
 }
 
@@ -204,6 +208,8 @@ impl OxyApp {
             keyboard_free: true,
             next_tab_id: 1,
             secret_results: mpsc::channel(),
+            updater: update::Updater::new(notify.clone()),
+            relaunch: None,
             notify,
             debug: DebugOpts {
                 screenshot: std::env::var_os("OXYTERM_SCREENSHOT").map(PathBuf::from),
@@ -573,12 +579,17 @@ impl OxyApp {
                 egui::widgets::global_theme_preference_buttons(ui);
             }).response);
             bar.push(ui.menu_button("Aide", |ui| {
+                if ui.button("Rechercher les mises à jour…").clicked() {
+                    self.updater.check(true);
+                    ui.close();
+                }
                 if ui.button("À propos").clicked() {
                     self.dialog = Some(Dialog::About);
                     ui.close();
                 }
             }).response);
             switch_menu_on_hover(ui, &bar);
+            self.updater.menu_button(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let go = ui.button("Connexion rapide").clicked();
@@ -1342,9 +1353,10 @@ impl OxyApp {
                     self.open_session(profile);
                 }
             }
-            DialogResult::SavePreferences { editor, timeout } => {
+            DialogResult::SavePreferences { editor, timeout, check_updates } => {
                 self.config.settings.editor = editor;
                 self.config.settings.connect_timeout_secs = timeout;
+                self.config.settings.check_updates = check_updates;
                 self.save_config();
                 self.set_flash("Préférences enregistrées", false);
             }
@@ -1531,6 +1543,19 @@ impl OxyApp {
             });
     }
 
+    /// Fenêtre des mises à jour ; « Redémarrer » ferme le programme, qui
+    /// lance la nouvelle version en quittant (voir `on_exit`).
+    fn update_window(&mut self, ctx: &egui::Context) {
+        let Some(relaunch) = self.updater.window(ctx) else { return };
+        let active: usize = self.tabs.iter().map(|t| t.transfers.active_count()).sum();
+        if active > 0 {
+            self.set_flash(format!("{active} transfert(s) en cours : attendez leur fin ou annulez-les avant de redémarrer."), true);
+            return;
+        }
+        self.relaunch = Some(relaunch);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.debug.screenshot.clone() else { return };
         if !self.debug.requested && self.debug.start.elapsed() >= self.debug.delay {
@@ -1578,6 +1603,9 @@ impl eframe::App for OxyApp {
             flashes.extend(c.poll());
         }
         flashes.extend(self.secret_results.1.try_iter());
+        // Pas de vérification automatique pendant une capture d'écran de débogage.
+        let auto_update = self.config.settings.check_updates && self.debug.screenshot.is_none();
+        flashes.extend(self.updater.poll(auto_update));
         for (msg, err) in flashes {
             self.set_flash(msg, err);
         }
@@ -1706,7 +1734,16 @@ impl eframe::App for OxyApp {
 
         self.prompts(&ctx);
         self.dialogs(&ctx);
+        self.update_window(&ctx);
         self.drag_overlay(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(r) = self.relaunch.take()
+            && let Err(e) = r.spawn()
+        {
+            eprintln!("oxyterm : redémarrage impossible : {e}");
+        }
     }
 }
 
@@ -1962,6 +1999,7 @@ mod tests {
             include_str!("term_tab.rs"),
             include_str!("terminal.rs"),
             include_str!("tunnels.rs"),
+            include_str!("update.rs"),
             // Textes venus du reste du programme (états, erreurs, résumés).
             include_str!("../config.rs"),
             include_str!("../edit.rs"),
@@ -1976,6 +2014,7 @@ mod tests {
             include_str!("../sys.rs"),
             include_str!("../transfer.rs"),
             include_str!("../tunnel.rs"),
+            include_str!("../update.rs"),
         ];
         let mut missing = std::collections::BTreeSet::new();
         for src in sources {

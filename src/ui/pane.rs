@@ -163,23 +163,12 @@ impl PaneState {
     }
 }
 
-/// Colonnes affichées selon la largeur du volet (le nom l'est toujours).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Columns {
-    size: bool,
-    modified: bool,
-    mode: bool,
-}
+/// Largeur minimale de la colonne « Nom » : en dessous, le tableau défile
+/// horizontalement au lieu de rétrécir.
+const NAME_MIN_WIDTH: f32 = 180.0;
 
-impl Columns {
-    fn for_width(width: f32) -> Self {
-        Self { size: width >= 250.0, modified: width >= 390.0, mode: width >= 490.0 }
-    }
-
-    fn count(self) -> usize {
-        1 + usize::from(self.size) + usize::from(self.modified) + usize::from(self.mode)
-    }
-}
+/// Largeurs initiales des colonnes Taille, Modifié et Droits.
+const SIDE_COLUMNS: [f32; 3] = [80.0, 125.0, 90.0];
 
 fn icon_for(e: &FileEntry) -> &'static str {
     if e.is_dir {
@@ -296,28 +285,41 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
     let mut drop_dir: Option<PathBuf> = None;
     let mut ctx_action: Option<PaneAction> = None;
 
-    // Volet étroit : les colonnes secondaires sont retirées plutôt que de
-    // forcer une largeur minimale.
-    let cols = Columns::for_width(ui.available_width());
-    ui.allocate_ui(egui::vec2(ui.available_width(), table_h), |ui| {
-        ui.add_enabled_ui(enabled, |ui| {
-            let mut table = TableBuilder::new(ui)
-                // Largeurs mémorisées par nombre de colonnes.
-                .id_salt(("pane", opts.tab, pane.side == Side::Left, cols.count()))
+    // Toutes les colonnes restent affichées : quand le volet est trop étroit,
+    // le tableau garde sa largeur minimale et défile horizontalement. « Nom »
+    // prend la place restante ; Taille, Modifié et Droits se redimensionnent
+    // (leur largeur totale, lue à l'image précédente, fixe le minimum).
+    let left = pane.side == Side::Left;
+    let side_w_id = Id::new(("pane-side-columns", opts.tab, left));
+    let side_w: f32 = ui.data(|d| d.get_temp(side_w_id)).unwrap_or(SIDE_COLUMNS.iter().sum());
+    let table_min_w = NAME_MIN_WIDTH
+        + side_w
+        + ui.spacing().item_spacing.x * SIDE_COLUMNS.len() as f32
+        + ui.spacing().scroll.allocated_width();
+    let table_w = ui.available_width().max(table_min_w.ceil() + 1.0);
+    let mut seen_side_w: Option<f32> = None;
+    let hscroll = egui::ScrollArea::horizontal()
+        .id_salt(("pane-hscroll", opts.tab, left))
+        .auto_shrink([false, false])
+        .max_height(table_h);
+    hscroll.show(ui, |ui| {
+        let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(table_w, table_h));
+        let mut scope = egui::UiBuilder::new().max_rect(rect);
+        if !enabled {
+            scope = scope.disabled();
+        }
+        ui.scope_builder(scope, |ui| {
+            let table = TableBuilder::new(ui)
+                .id_salt(("pane", opts.tab, left))
                 .striped(true)
                 .resizable(true)
                 .sense(Sense::click_and_drag())
                 .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::remainder().at_least(110.0).clip(true));
-            if cols.size {
-                table = table.column(Column::initial(80.0).at_least(50.0).clip(true));
-            }
-            if cols.modified {
-                table = table.column(Column::initial(125.0).at_least(60.0).clip(true));
-            }
-            if cols.mode {
-                table = table.column(Column::initial(90.0).at_least(60.0).clip(true));
-            }
+                // Non redimensionnable : sa largeur suit celle du volet.
+                .column(Column::remainder().at_least(NAME_MIN_WIDTH).clip(true).resizable(false))
+                .column(Column::initial(SIDE_COLUMNS[0]).at_least(50.0).clip(true))
+                .column(Column::initial(SIDE_COLUMNS[1]).at_least(60.0).clip(true))
+                .column(Column::initial(SIDE_COLUMNS[2]).at_least(60.0).clip(true));
             let mut table = table
                 .min_scrolled_height(0.0)
                 .max_scroll_height(table_h)
@@ -343,24 +345,19 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
             table
                 .header(row_h + 2.0, |mut h| {
                     h.col(|ui| header(ui, "Nom", SortKey::Name, pane, &mut sort_clicked));
-                    if cols.size {
-                        h.col(|ui| header(ui, "Taille", SortKey::Size, pane, &mut sort_clicked));
-                    }
-                    if cols.modified {
-                        h.col(|ui| header(ui, "Modifié", SortKey::Modified, pane, &mut sort_clicked));
-                    }
-                    if cols.mode {
-                        h.col(|ui| header(ui, "Droits", SortKey::Mode, pane, &mut sort_clicked));
-                    }
+                    h.col(|ui| header(ui, "Taille", SortKey::Size, pane, &mut sort_clicked));
+                    h.col(|ui| header(ui, "Modifié", SortKey::Modified, pane, &mut sort_clicked));
+                    h.col(|ui| header(ui, "Droits", SortKey::Mode, pane, &mut sort_clicked));
                 })
                 .body(|body| {
+                    seen_side_w = Some(body.widths()[1..].iter().sum());
                     body.rows(row_h, n_rows, |mut row| {
                         let r = row.index();
                         if r < parent_row {
                             row.col(|ui| {
                                 ui.label("⬆ ..");
                             });
-                            for _ in 1..cols.count() {
+                            for _ in SIDE_COLUMNS {
                                 row.col(|_| {});
                             }
                             let resp = row.response();
@@ -393,23 +390,17 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
                             }
                             ui.add(egui::Label::new(text).truncate());
                         });
-                        if cols.size {
-                            row.col(|ui| {
-                                if !e.is_dir {
-                                    ui.label(fsentry::format_size(e.size));
-                                }
-                            });
-                        }
-                        if cols.modified {
-                            row.col(|ui| {
-                                ui.label(fsentry::format_time(e.mtime));
-                            });
-                        }
-                        if cols.mode {
-                            row.col(|ui| {
-                                ui.monospace(fsentry::format_mode(e.mode, e.is_dir, e.is_link));
-                            });
-                        }
+                        row.col(|ui| {
+                            if !e.is_dir {
+                                ui.label(fsentry::format_size(e.size));
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(fsentry::format_time(e.mtime));
+                        });
+                        row.col(|ui| {
+                            ui.monospace(fsentry::format_mode(e.mode, e.is_dir, e.is_link));
+                        });
                         let resp = row.response();
                         if resp.double_clicked() {
                             open = Some(vi);
@@ -492,6 +483,14 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
             }
         });
     });
+    // Une colonne redimensionnée change la largeur minimale du tableau :
+    // nouvelle image tout de suite pour l'appliquer.
+    if let Some(w) = seen_side_w
+        && (w - side_w).abs() > 0.5
+    {
+        ui.data_mut(|d| d.insert_temp(side_w_id, w));
+        ui.ctx().request_repaint();
+    }
 
     // --- Application des clics ---
     if go_up {

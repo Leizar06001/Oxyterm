@@ -213,6 +213,8 @@ pub struct Settings {
     pub serial: crate::serial::SerialSettings,
     /// Place du terminal dans un onglet de fichiers.
     pub terminal_position: TermPosition,
+    /// Recherche d'une nouvelle version sur GitHub au lancement.
+    pub check_updates: bool,
 }
 
 /// Place du terminal à côté des volets de fichiers.
@@ -234,6 +236,7 @@ impl Default for Settings {
             editor: String::new(),
             serial: crate::serial::SerialSettings::default(),
             terminal_position: TermPosition::default(),
+            check_updates: true,
         }
     }
 }

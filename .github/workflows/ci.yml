@@ -49,21 +49,9 @@ jobs:
           path: target/release/oxyterm
           if-no-files-found: error
 
-  build:
-    name: ${{ matrix.name }} — compilation
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-            artifact: oxyterm-windows-x86_64
-            binary: target/release/oxyterm.exe
-          - name: macOS
-            os: macos-latest
-            artifact: oxyterm-macos-arm64
-            binary: target/release/oxyterm
-    runs-on: ${{ matrix.os }}
+  windows:
+    name: Windows — compilation
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -78,6 +66,74 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.binary }}
+          name: oxyterm-windows-x86_64
+          path: target/release/oxyterm.exe
           if-no-files-found: error
+
+  # Application Oxyterm.app (OpenSSL compris), livrée dans une image disque :
+  # un .app nu perdrait ses droits d'exécution dans l'archive des « Artifacts ».
+  macos:
+    name: macOS — application
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilation et empaquetage (.app, .dmg)
+        run: ./macos/build-app.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxyterm-macos-arm64
+          path: |
+            target/release/Oxyterm-*.dmg
+            target/release/Oxyterm-macos-*.zip
+          if-no-files-found: error
+
+  # Tag vX.Y.Z : publie une version GitHub (« Releases ») avec les fichiers de
+  # chaque plateforme et leurs empreintes. La mise à jour intégrée
+  # (src/update.rs) cherche ces noms de fichiers : ne pas les changer seuls.
+  release:
+    name: Publication de la version
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Le tag correspond à la version de Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME mais Cargo.toml indique $version"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Fichiers et empreintes
+        run: |
+          mkdir dist
+          cp artifacts/oxyterm-linux-x86_64/oxyterm dist/oxyterm-linux-x86_64
+          cp artifacts/oxyterm-windows-x86_64/oxyterm.exe dist/oxyterm-windows-x86_64.exe
+          cp artifacts/oxyterm-macos-arm64/* dist/
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Version GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Oxyterm ${GITHUB_REF_NAME#v}" \
+            --generate-notes
