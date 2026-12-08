@@ -1,0 +1,445 @@
+//! Profils de serveurs et réglages, persistés dans `~/.config/oxyterm/config.toml`.
+//!
+//! Aucun secret (mot de passe, phrase de passe) n'est jamais écrit dans ce fichier.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Méthode d'authentification d'un profil.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// Agent SSH, puis clés (celle du profil ou ~/.ssh/id_*), puis mot de passe.
+    #[default]
+    Auto,
+    Agent,
+    Key,
+    Password,
+}
+
+impl AuthMethod {
+    pub const ALL: [AuthMethod; 4] = [
+        AuthMethod::Auto,
+        AuthMethod::Agent,
+        AuthMethod::Key,
+        AuthMethod::Password,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthMethod::Auto => "Automatique (agent, clés, mot de passe)",
+            AuthMethod::Agent => "Agent SSH uniquement",
+            AuthMethod::Key => "Clé privée",
+            AuthMethod::Password => "Mot de passe",
+        }
+    }
+}
+
+/// Que faire quand le fichier de destination existe déjà.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    #[default]
+    Ask,
+    Overwrite,
+    Skip,
+    /// Écrase si la taille diffère ou si la source est plus récente.
+    OverwriteIfDifferent,
+}
+
+impl ConflictPolicy {
+    pub const ALL: [ConflictPolicy; 4] = [
+        ConflictPolicy::Ask,
+        ConflictPolicy::Overwrite,
+        ConflictPolicy::Skip,
+        ConflictPolicy::OverwriteIfDifferent,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConflictPolicy::Ask => "Demander",
+            ConflictPolicy::Overwrite => "Toujours écraser",
+            ConflictPolicy::Skip => "Toujours ignorer",
+            ConflictPolicy::OverwriteIfDifferent => "Écraser si différent / plus récent",
+        }
+    }
+}
+
+fn default_port() -> u16 {
+    22
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ServerProfile {
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    /// Vide = utilisateur local courant.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default)]
+    pub auth: AuthMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<PathBuf>,
+    /// Dossier distant à l'ouverture (vide = dossier personnel).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remote_dir: String,
+    /// Dossier local à l'ouverture (vide = dossier personnel).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local_dir: String,
+}
+
+impl ServerProfile {
+    pub fn new(id: u64) -> Self {
+        Self {
+            id,
+            name: String::new(),
+            group: String::new(),
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            auth: AuthMethod::Auto,
+            key_path: None,
+            remote_dir: String::new(),
+            local_dir: String::new(),
+        }
+    }
+
+    pub fn effective_user(&self) -> String {
+        if self.username.trim().is_empty() {
+            local_username()
+        } else {
+            self.username.trim().to_string()
+        }
+    }
+
+    /// `utilisateur@hôte` ou `utilisateur@hôte:port`.
+    pub fn target(&self) -> String {
+        if self.port == 22 {
+            format!("{}@{}", self.effective_user(), self.host)
+        } else {
+            format!("{}@{}:{}", self.effective_user(), self.host, self.port)
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.target()
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// Analyse une saisie de connexion rapide : `[utilisateur@]hôte[:port]`.
+    pub fn parse_quick(input: &str, id: u64) -> Option<Self> {
+        let input = input.trim();
+        if input.is_empty() {
+            return None;
+        }
+        let (user, rest) = match input.rsplit_once('@') {
+            Some((u, r)) => (u.to_string(), r),
+            None => (String::new(), input),
+        };
+        let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+            // [ipv6]:port
+            let (h, after) = inner.split_once(']')?;
+            let port = match after.strip_prefix(':') {
+                Some(p) => p.parse().ok()?,
+                None => 22,
+            };
+            (h.to_string(), port)
+        } else if rest.matches(':').count() == 1 {
+            let (h, p) = rest.split_once(':')?;
+            (h.to_string(), p.parse().ok()?)
+        } else {
+            (rest.to_string(), 22)
+        };
+        if host.is_empty() {
+            return None;
+        }
+        let mut p = ServerProfile::new(id);
+        p.host = host;
+        p.port = port;
+        p.username = user;
+        Some(p)
+    }
+}
+
+pub fn local_username() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "root".into())
+}
+
+pub fn home_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|b| b.home_dir().to_path_buf())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Remplace un `~` initial par le dossier personnel.
+pub fn expand_tilde(p: &str) -> PathBuf {
+    if p == "~" {
+        home_dir()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        PathBuf::from(p)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub show_hidden: bool,
+    pub conflict_policy: ConflictPolicy,
+    /// `None` = `~/.ssh/known_hosts`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_hosts: Option<PathBuf>,
+    pub connect_timeout_secs: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            show_hidden: false,
+            conflict_policy: ConflictPolicy::Ask,
+            known_hosts: None,
+            connect_timeout_secs: 15,
+        }
+    }
+}
+
+impl Settings {
+    pub fn known_hosts_path(&self) -> PathBuf {
+        self.known_hosts
+            .clone()
+            .unwrap_or_else(|| home_dir().join(".ssh").join("known_hosts"))
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Config {
+    #[serde(default)]
+    pub settings: Settings,
+    #[serde(default, rename = "server")]
+    pub servers: Vec<ServerProfile>,
+}
+
+impl Config {
+    /// `$OXYTERM_CONFIG` si défini, sinon `~/.config/oxyterm/config.toml`.
+    pub fn default_path() -> PathBuf {
+        if let Some(p) = std::env::var_os("OXYTERM_CONFIG") {
+            return PathBuf::from(p);
+        }
+        directories::ProjectDirs::from("", "", "oxyterm")
+            .map(|d| d.config_dir().join("config.toml"))
+            .unwrap_or_else(|| home_dir().join(".config/oxyterm/config.toml"))
+    }
+
+    /// Ancien emplacement (l'application s'appelait MobaTerm).
+    fn legacy_path() -> PathBuf {
+        directories::ProjectDirs::from("", "", "mobaterm")
+            .map(|d| d.config_dir().join("config.toml"))
+            .unwrap_or_else(|| home_dir().join(".config/mobaterm/config.toml"))
+    }
+
+    /// Au premier lancement sous le nouveau nom, reprend la configuration de
+    /// l'ancien emplacement (copie : l'ancien fichier reste en place).
+    /// Renvoie un message si une copie a eu lieu.
+    pub fn migrate_legacy(path: &Path) -> Option<String> {
+        if std::env::var_os("OXYTERM_CONFIG").is_some() || path.exists() {
+            return None;
+        }
+        let old = Self::legacy_path();
+        let config = Self::load(&old).ok().filter(|_| old.exists())?;
+        config.save(path).ok()?;
+        Some(format!("Configuration reprise de {}", old.display()))
+    }
+
+    pub fn load(path: &Path) -> Result<Config> {
+        match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text)
+                .with_context(|| format!("Fichier de configuration invalide : {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("Lecture de {}", path.display())),
+        }
+    }
+
+    /// Écriture atomique (fichier temporaire puis renommage), droits 0600.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("Création de {}", dir.display()))?;
+        }
+        let text = toml::to_string_pretty(self).context("Sérialisation de la configuration")?;
+        let tmp = path.with_extension("toml.tmp");
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .with_context(|| format!("Écriture de {}", tmp.display()))?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all().ok();
+        }
+        fs::rename(&tmp, path).with_context(|| format!("Écriture de {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.servers.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn server(&self, id: u64) -> Option<&ServerProfile> {
+        self.servers.iter().find(|s| s.id == id)
+    }
+
+    /// Ajoute les hôtes de `~/.ssh/config` absents de la liste. Renvoie le nombre ajouté.
+    pub fn import_profiles(&mut self, imported: Vec<ServerProfile>) -> usize {
+        let mut added = 0;
+        for mut p in imported {
+            let exists = self.servers.iter().any(|s| {
+                s.name == p.name || (s.host == p.host && s.port == p.port && s.username == p.username)
+            });
+            if !exists {
+                p.id = self.next_id();
+                self.servers.push(p);
+                added += 1;
+            }
+        }
+        added
+    }
+}
+
+/// Lecture (seule) de `~/.ssh/config` : un profil par alias `Host` sans joker.
+///
+/// Gère `HostName`, `User`, `Port` et `IdentityFile`. Les blocs `Match`,
+/// les jokers et `Include` sont ignorés.
+pub fn parse_ssh_config(text: &str) -> Vec<ServerProfile> {
+    let mut profiles: Vec<ServerProfile> = Vec::new();
+    // Indices des profils concernés par le bloc `Host` courant.
+    let mut current: Vec<usize> = Vec::new();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = match line.find(|c: char| c.is_whitespace() || c == '=') {
+            Some(i) => {
+                let (k, v) = line.split_at(i);
+                (k.to_ascii_lowercase(), v.trim_start_matches(|c: char| c.is_whitespace() || c == '=').trim())
+            }
+            None => continue,
+        };
+        let value = value.trim_matches('"');
+        match key.as_str() {
+            "host" => {
+                current.clear();
+                for alias in value.split_whitespace() {
+                    if alias.contains(['*', '?', '!']) {
+                        continue;
+                    }
+                    let mut p = ServerProfile::new(0);
+                    p.name = alias.to_string();
+                    p.host = alias.to_string();
+                    p.group = "~/.ssh/config".into();
+                    profiles.push(p);
+                    current.push(profiles.len() - 1);
+                }
+            }
+            "match" => current.clear(),
+            // Comme OpenSSH, la première valeur trouvée l'emporte.
+            "hostname" => {
+                for &i in &current {
+                    if profiles[i].host == profiles[i].name {
+                        profiles[i].host = value.to_string();
+                    }
+                }
+            }
+            "user" => {
+                for &i in &current {
+                    if profiles[i].username.is_empty() {
+                        profiles[i].username = value.to_string();
+                    }
+                }
+            }
+            "port" => {
+                if let Ok(port) = value.parse::<u16>() {
+                    for &i in &current {
+                        if profiles[i].port == 22 {
+                            profiles[i].port = port;
+                        }
+                    }
+                }
+            }
+            "identityfile" => {
+                for &i in &current {
+                    if profiles[i].key_path.is_none() {
+                        profiles[i].key_path = Some(expand_tilde(value));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    profiles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_toml() {
+        let mut c = Config::default();
+        let mut p = ServerProfile::new(1);
+        p.name = "prod".into();
+        p.host = "example.org".into();
+        p.port = 2222;
+        p.auth = AuthMethod::Key;
+        p.key_path = Some("/home/x/.ssh/id_ed25519".into());
+        c.servers.push(p.clone());
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.servers, vec![p]);
+    }
+
+    #[test]
+    fn quick_connect_parsing() {
+        let p = ServerProfile::parse_quick("bob@host.lan:2200", 1).unwrap();
+        assert_eq!((p.username.as_str(), p.host.as_str(), p.port), ("bob", "host.lan", 2200));
+        let p = ServerProfile::parse_quick("10.0.0.1", 1).unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("10.0.0.1", 22));
+        let p = ServerProfile::parse_quick("root@[::1]:22", 1).unwrap();
+        assert_eq!(p.host, "::1");
+        assert!(ServerProfile::parse_quick("bob@", 1).is_none());
+    }
+
+    #[test]
+    fn ssh_config_import() {
+        let text = "Host *\n  User global\n\nHost web web2\n  HostName 192.168.1.10\n  User deploy\n  Port 2022\n  IdentityFile ~/.ssh/id_web\n\nHost db\n  HostName=db.internal\nMatch host foo\n  User nope\n";
+        let p = parse_ssh_config(text);
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].name, "web");
+        assert_eq!(p[0].host, "192.168.1.10");
+        assert_eq!(p[0].username, "deploy");
+        assert_eq!(p[0].port, 2022);
+        assert!(p[0].key_path.as_ref().unwrap().ends_with(".ssh/id_web"));
+        assert_eq!(p[1].name, "web2");
+        assert_eq!(p[2].host, "db.internal");
+        assert_eq!(p[2].username, "");
+    }
+}
