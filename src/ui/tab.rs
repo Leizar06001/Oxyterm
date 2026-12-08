@@ -694,7 +694,7 @@ impl SessionTab {
         }
     }
 
-    fn navigate_local(&mut self, side: Side, path: PathBuf) {
+    pub fn navigate_local(&mut self, side: Side, path: PathBuf) {
         match fsentry::list_local(&path) {
             Ok(entries) => {
                 let path = std::fs::canonicalize(&path).unwrap_or(path);

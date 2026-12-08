@@ -10,11 +10,19 @@ use eframe::egui::{self, Color32, RichText, Ui};
 use crate::session::Notify;
 use crate::update::{self, Relaunch, Release};
 
+/// Demande de l'utilisateur dans la fenêtre des mises à jour.
+pub enum UpdateAction {
+    /// Quitter et lancer la nouvelle version.
+    Restart(Relaunch),
+    /// Ne plus signaler cette version d'elle-même.
+    Skip(String),
+}
+
 /// Intervalle entre deux vérifications automatiques.
 const RECHECK: Duration = Duration::from_secs(24 * 3600);
 
 enum Msg {
-    Checked { result: Result<Option<Release>, String>, manual: bool },
+    Checked { result: Result<Option<Box<Release>>, String>, manual: bool },
     Progress(u64, u64),
     Installed(Result<Relaunch, String>),
 }
@@ -59,7 +67,7 @@ impl Updater {
         self.last_check = Some(Instant::now());
         let (tx, notify) = (self.tx.clone(), self.notify.clone());
         let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-            let result = update::check().map_err(|e| format!("{e:#}"));
+            let result = update::check().map(|r| r.map(Box::new)).map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Checked { result, manual });
             notify();
         });
@@ -91,16 +99,18 @@ impl Updater {
     }
 
     /// Résultats des tâches de fond, et vérification quotidienne si `auto`.
-    /// Renvoie un message pour la barre d'état.
-    pub fn poll(&mut self, auto: bool) -> Option<(String, bool)> {
+    /// `skipped` : version ignorée, signalée seulement à une recherche
+    /// demandée. Renvoie un message pour la barre d'état.
+    pub fn poll(&mut self, auto: bool, skipped: &str) -> Option<(String, bool)> {
         let mut flash = None;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Checked { result, manual } => {
                     self.state = match result {
+                        Ok(Some(r)) if !manual && r.version == skipped => State::Idle,
                         Ok(Some(r)) => {
                             flash = Some((format!("Oxyterm {} est disponible (menu ⬆ en haut)", r.version), false));
-                            State::Available(r)
+                            State::Available(*r)
                         }
                         Ok(None) if manual => State::UpToDate,
                         Err(error) if manual => State::Failed { error, release: None },
@@ -150,15 +160,15 @@ impl Updater {
         }
     }
 
-    /// Fenêtre des mises à jour. Renvoie de quoi relancer le programme quand
-    /// l'utilisateur demande à redémarrer.
-    pub fn window(&mut self, ctx: &egui::Context) -> Option<Relaunch> {
+    /// Fenêtre des mises à jour. Renvoie ce que l'utilisateur demande
+    /// (redémarrer, ignorer une version).
+    pub fn window(&mut self, ctx: &egui::Context) -> Option<UpdateAction> {
         if !self.open {
             return None;
         }
         let mut open = true;
         let mut close = false;
-        let mut restart = None;
+        let mut action = None;
         let mut install = None;
         let mut retry_check = false;
         egui::Window::new("Mise à jour d'Oxyterm")
@@ -200,6 +210,14 @@ impl Updater {
                             }
                             ui.hyperlink_to("Page de la version", &r.page);
                             close = ui.button("Plus tard").clicked();
+                            if ui
+                                .button("Ignorer cette version")
+                                .on_hover_text("Ne plus la signaler au lancement (Aide > Rechercher la montre encore)")
+                                .clicked()
+                            {
+                                action = Some(UpdateAction::Skip(r.version.clone()));
+                                close = true;
+                            }
                         });
                     }
                     State::Downloading { release, done, total } => {
@@ -217,7 +235,7 @@ impl Updater {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui.button("Redémarrer maintenant").clicked() {
-                                restart = Some(relaunch.clone());
+                                action = Some(UpdateAction::Restart(relaunch.clone()));
                             }
                             close = ui.button("Plus tard").clicked();
                         });
@@ -250,11 +268,12 @@ impl Updater {
         if !open || close {
             self.open = false;
             // Un résultat déjà lu ne revient pas à la prochaine ouverture.
-            if matches!(self.state, State::UpToDate | State::Failed { release: None, .. }) {
+            let skipped = matches!(action, Some(UpdateAction::Skip(_)));
+            if skipped || matches!(self.state, State::UpToDate | State::Failed { release: None, .. }) {
                 self.state = State::Idle;
             }
         }
-        restart
+        action
     }
 }
 

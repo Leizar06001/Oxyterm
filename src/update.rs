@@ -3,7 +3,10 @@
 //! l'exécutable, ou de l'application `Oxyterm.app` sous macOS.
 //!
 //! Chaque version publiée contient un fichier par plateforme (voir
-//! [`asset_name`]) et `SHA256SUMS`. La CI les publie au push d'un tag `vX.Y.Z`.
+//! [`asset_name`]), `SHA256SUMS` et sa signature `SHA256SUMS.minisig`. La CI
+//! les publie au push d'un tag `vX.Y.Z` ; la signature est faite avec la clé
+//! secrète du dépôt (secret GitHub `MINISIGN_SECRET_KEY`) et vérifiée ici avec
+//! la clé publique `.github/minisign.pub`.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -19,8 +22,11 @@ use sha2::{Digest, Sha256};
 pub const REPO: &str = "Leizar06001/Oxyterm";
 /// Version de ce programme.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-/// Fichier des empreintes, au format de `sha256sum`.
+/// Fichier des empreintes, au format de `sha256sum`, et sa signature.
 const SUMS: &str = "SHA256SUMS";
+const SUMS_SIG: &str = "SHA256SUMS.minisig";
+/// Clé publique minisign des versions publiées.
+const PUBLIC_KEY: &str = include_str!("../.github/minisign.pub");
 
 /// Version publiée plus récente que celle-ci.
 #[derive(Clone, Debug)]
@@ -33,12 +39,14 @@ pub struct Release {
     pub page: String,
     asset: Option<Asset>,
     sums: Option<Asset>,
+    sums_sig: Option<Asset>,
 }
 
 impl Release {
-    /// La version contient un fichier pour cette plateforme et ses empreintes.
+    /// La version contient un fichier pour cette plateforme, ses empreintes
+    /// et leur signature.
     pub fn installable(&self) -> bool {
-        self.asset.is_some() && self.sums.is_some()
+        self.asset.is_some() && self.sums.is_some() && self.sums_sig.is_some()
     }
 }
 
@@ -125,6 +133,7 @@ fn release_from(api: ApiRelease, current: &str, asset: Option<&str>) -> Option<R
     Some(Release {
         asset: asset.and_then(find),
         sums: find(SUMS),
+        sums_sig: find(SUMS_SIG),
         version,
         notes: api.body.unwrap_or_default().trim().to_string(),
         page: api.html_url,
@@ -137,6 +146,14 @@ fn expected_sum(sums: &str, name: &str) -> Option<String> {
         let (hash, file) = line.trim().split_once(char::is_whitespace)?;
         (file.trim().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
     })
+}
+
+/// Vérifie que `data` (le fichier des empreintes) est signé par la clé des
+/// versions d'Oxyterm.
+fn verify_signature(data: &[u8], signature: &str) -> Result<()> {
+    let key = minisign_verify::PublicKey::decode(PUBLIC_KEY).map_err(|e| anyhow!("clé publique illisible : {e}"))?;
+    let sig = minisign_verify::Signature::decode(signature).map_err(|e| anyhow!("signature illisible : {e}"))?;
+    key.verify(data, &sig, false).map_err(|_| anyhow!("signature de {SUMS} invalide, mise à jour refusée"))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -244,11 +261,16 @@ pub fn install(release: &Release, progress: &mut dyn FnMut(u64, u64)) -> Result<
         .as_ref()
         .ok_or_else(|| anyhow!("la version {} ne contient pas de fichier pour cette plateforme", release.version))?;
     let sums = release.sums.as_ref().ok_or_else(|| anyhow!("la version {} n'a pas de fichier {SUMS}", release.version))?;
-    let sums_text = agent()
-        .get(&sums.browser_download_url)
-        .call()
-        .and_then(|mut r| r.body_mut().read_to_string())
-        .map_err(|e| anyhow!("lecture de {SUMS} impossible : {e}"))?;
+    let sig = release.sums_sig.as_ref().ok_or_else(|| anyhow!("la version {} n'est pas signée", release.version))?;
+    let fetch = |a: &Asset| {
+        agent()
+            .get(&a.browser_download_url)
+            .call()
+            .and_then(|mut r| r.body_mut().read_to_string())
+            .map_err(|e| anyhow!("lecture de {} impossible : {e}", a.name))
+    };
+    let sums_text = fetch(sums)?;
+    verify_signature(sums_text.as_bytes(), &fetch(sig)?)?;
     let expected = expected_sum(&sums_text, &asset.name).ok_or_else(|| anyhow!("{} absent de {SUMS}", asset.name))?;
 
     let target = Target::current()?;
@@ -372,7 +394,8 @@ mod tests {
         let api: ApiRelease = serde_json::from_str(
             r#"{"tag_name":"v9.0.0","body":" Notes ","html_url":"https://example.invalid/r",
                 "assets":[{"name":"oxyterm-linux-x86_64","browser_download_url":"https://example.invalid/a","size":3},
-                          {"name":"SHA256SUMS","browser_download_url":"https://example.invalid/s","size":1}]}"#,
+                          {"name":"SHA256SUMS","browser_download_url":"https://example.invalid/s","size":1},
+                          {"name":"SHA256SUMS.minisig","browser_download_url":"https://example.invalid/g","size":1}]}"#,
         )
         .unwrap();
         let r = release_from(api, "0.1.0", Some("oxyterm-linux-x86_64")).unwrap();
@@ -454,6 +477,17 @@ mod tests {
     #[ignore = "accès réseau"]
     fn github_answers() {
         check().unwrap();
+    }
+
+    /// Signature d'essai faite avec la clé secrète des versions (message
+    /// « oxyterm-test\\n ») : la clé publique intégrée la reconnaît.
+    const TEST_SIGNATURE: &str = "untrusted comment: signature from rsign secret key\nRUR5Ekbi8kU3DqzZdWIo8o8xtpeC2I7xE45VIShXIKY/cyzimbIak1JVeminQrYAFlQXWT05BIyuty7jfumPAHK2c/uNfUpyxwQ=\ntrusted comment: essai\n39nTMlwwBclkoUUAA3Vf9TUym0V0to/asbzy3qrLktR0wd7decGi/kGCcxEljP1fG+yP+tTF0aFGWAUqCfwsBg==";
+
+    #[test]
+    fn release_signature() {
+        verify_signature(b"oxyterm-test\n", TEST_SIGNATURE).unwrap();
+        assert!(verify_signature(b"oxyterm-test modifie\n", TEST_SIGNATURE).is_err());
+        assert!(verify_signature(b"oxyterm-test\n", "n'importe quoi").is_err());
     }
 
     #[test]

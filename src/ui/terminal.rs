@@ -7,41 +7,131 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point, Side as CellSide};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side as CellSide};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor, Rgb};
 use eframe::egui::{
-    self, Color32, CursorIcon, Event, EventFilter, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2,
+    self, Color32, CursorIcon, Event, EventFilter, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextEdit,
+    Ui, UiBuilder, Vec2,
     text::{LayoutJob, TextFormat},
 };
 
-const DEFAULT_FG: Color32 = Color32::from_rgb(0xd4, 0xd4, 0xd4);
-const DEFAULT_BG: Color32 = Color32::from_rgb(0x1a, 0x1b, 0x1e);
-const CURSOR: Color32 = Color32::from_rgb(0xc8, 0xc8, 0xc8);
-const PAD: f32 = 4.0;
+use crate::config::{TERMINAL_FONT_RANGE, TERMINAL_FONT_SIZE, TermTheme};
 
-/// Les 16 couleurs de base (normales puis vives).
-const BASE16: [Color32; 16] = [
-    Color32::from_rgb(0x00, 0x00, 0x00),
-    Color32::from_rgb(0xcd, 0x31, 0x31),
-    Color32::from_rgb(0x0d, 0xbc, 0x79),
-    Color32::from_rgb(0xe5, 0xe5, 0x10),
-    Color32::from_rgb(0x24, 0x72, 0xc8),
-    Color32::from_rgb(0xbc, 0x3f, 0xbc),
-    Color32::from_rgb(0x11, 0xa8, 0xcd),
-    Color32::from_rgb(0xe5, 0xe5, 0xe5),
-    Color32::from_rgb(0x66, 0x66, 0x66),
-    Color32::from_rgb(0xf1, 0x4c, 0x4c),
-    Color32::from_rgb(0x23, 0xd1, 0x8b),
-    Color32::from_rgb(0xf5, 0xf5, 0x43),
-    Color32::from_rgb(0x3b, 0x8e, 0xea),
-    Color32::from_rgb(0xd6, 0x70, 0xd6),
-    Color32::from_rgb(0x29, 0xb8, 0xdb),
-    Color32::from_rgb(0xff, 0xff, 0xff),
-];
+const PAD: f32 = 4.0;
+/// Fond et texte du résultat de recherche affiché.
+const MATCH_BG: Color32 = Color32::from_rgb(230, 170, 40);
+const MATCH_FG: Color32 = Color32::BLACK;
+
+const fn hex(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+/// Couleurs d'un thème : texte, fond, curseur et les 16 couleurs de base
+/// (normales puis vives).
+struct Palette {
+    fg: Color32,
+    bg: Color32,
+    cursor: Color32,
+    base: [Color32; 16],
+}
+
+const DARK: Palette = Palette {
+    fg: hex(0xd4d4d4),
+    bg: hex(0x1a1b1e),
+    cursor: hex(0xc8c8c8),
+    base: [
+        hex(0x000000), hex(0xcd3131), hex(0x0dbc79), hex(0xe5e510), hex(0x2472c8), hex(0xbc3fbc), hex(0x11a8cd),
+        hex(0xe5e5e5), hex(0x666666), hex(0xf14c4c), hex(0x23d18b), hex(0xf5f543), hex(0x3b8eea), hex(0xd670d6),
+        hex(0x29b8db), hex(0xffffff),
+    ],
+};
+
+const LIGHT: Palette = Palette {
+    fg: hex(0x383a42),
+    bg: hex(0xfafafa),
+    cursor: hex(0x526fff),
+    base: [
+        hex(0x383a42), hex(0xe45649), hex(0x50a14f), hex(0xc18401), hex(0x4078f2), hex(0xa626a4), hex(0x0184bc),
+        hex(0xa0a1a7), hex(0x4f525e), hex(0xe06c75), hex(0x3e953a), hex(0x986801), hex(0x2f5fd0), hex(0x9a1f98),
+        hex(0x0997b3), hex(0x202227),
+    ],
+};
+
+const SOLARIZED: Palette = Palette {
+    fg: hex(0x839496),
+    bg: hex(0x002b36),
+    cursor: hex(0x93a1a1),
+    base: [
+        hex(0x073642), hex(0xdc322f), hex(0x859900), hex(0xb58900), hex(0x268bd2), hex(0xd33682), hex(0x2aa198),
+        hex(0xeee8d5), hex(0x586e75), hex(0xcb4b16), hex(0x93a1a1), hex(0xb58900), hex(0x839496), hex(0x6c71c4),
+        hex(0x93a1a1), hex(0xfdf6e3),
+    ],
+};
+
+const GRUVBOX: Palette = Palette {
+    fg: hex(0xebdbb2),
+    bg: hex(0x282828),
+    cursor: hex(0xebdbb2),
+    base: [
+        hex(0x282828), hex(0xcc241d), hex(0x98971a), hex(0xd79921), hex(0x458588), hex(0xb16286), hex(0x689d6a),
+        hex(0xa89984), hex(0x928374), hex(0xfb4934), hex(0xb8bb26), hex(0xfabd2f), hex(0x83a598), hex(0xd3869b),
+        hex(0x8ec07c), hex(0xebdbb2),
+    ],
+};
+
+fn palette(theme: TermTheme) -> &'static Palette {
+    match theme {
+        TermTheme::Dark => &DARK,
+        TermTheme::Light => &LIGHT,
+        TermTheme::Solarized => &SOLARIZED,
+        TermTheme::Gruvbox => &GRUVBOX,
+    }
+}
+
+/// Réglages communs à tous les terminaux (police, couleurs), déposés par
+/// l'application dans la mémoire d'egui. Le zoom au clavier les modifie :
+/// l'application les relit pour les enregistrer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TermPrefs {
+    pub font_size: f32,
+    pub theme: TermTheme,
+}
+
+impl Default for TermPrefs {
+    fn default() -> Self {
+        Self { font_size: TERMINAL_FONT_SIZE, theme: TermTheme::default() }
+    }
+}
+
+impl TermPrefs {
+    fn id() -> Id {
+        Id::new("oxyterm-terminal-prefs")
+    }
+
+    pub fn get(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp(Self::id())).unwrap_or_default()
+    }
+
+    pub fn set(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::id(), self));
+    }
+}
+
+/// Recherche dans l'historique.
+#[derive(Default)]
+struct Search {
+    query: String,
+    regex: Option<RegexSearch>,
+    /// Résultat affiché.
+    current: Option<Match>,
+    /// Donner le focus au champ au prochain affichage.
+    focus: bool,
+}
 
 /// Ce que le terminal signale en traitant les données reçues.
 #[derive(Default)]
@@ -88,13 +178,16 @@ pub struct Terminal {
     replies: Replies,
     cols: usize,
     rows: usize,
-    font_size: f32,
     /// Défilement à la molette pas encore appliqué (fraction de ligne).
     scroll_acc: f32,
     /// Prendre le focus au prochain affichage.
     focus_next: bool,
     /// Collage demandé (menu, Maj+Inser) : le contenu arrive plus tard.
     paste_requested: bool,
+    /// Barre de recherche ouverte.
+    search: Option<Search>,
+    /// Lien sous la souris (Cmd/Ctrl enfoncé) : souligné.
+    hover_link: Option<Match>,
 }
 
 impl Terminal {
@@ -108,10 +201,11 @@ impl Terminal {
             replies,
             cols,
             rows,
-            font_size: 13.0,
             scroll_acc: 0.0,
             focus_next: false,
             paste_requested: false,
+            search: None,
+            hover_link: None,
         }
     }
 
@@ -168,15 +262,18 @@ impl Terminal {
         (self.cols, self.rows)
     }
 
-    pub fn zoom(&mut self, delta: f32) {
-        self.font_size = (self.font_size + delta).clamp(8.0, 32.0);
+    /// Ouvre la barre de recherche (ou y redonne le focus).
+    pub fn open_search(&mut self) {
+        self.search.get_or_insert_with(Search::default).focus = true;
     }
 
     /// Dessine le terminal sur tout l'espace disponible et traite clavier et
     /// souris. Renvoie les octets tapés ; les réponses du terminal se lisent
     /// avec [`Terminal::take_replies`].
     pub fn show(&mut self, ui: &mut Ui, keys: KeyOpts) -> Vec<u8> {
-        let font = FontId::monospace(self.font_size);
+        let prefs = TermPrefs::get(ui.ctx());
+        let pal = palette(prefs.theme);
+        let font = FontId::monospace(prefs.font_size);
         let (cw, rh) = ui.ctx().fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let id = resp.id;
@@ -197,8 +294,24 @@ impl Terminal {
             )
         });
         let focused = resp.has_focus();
+        // Cmd/Ctrl + survol d'un lien : souligné, ouvert au clic.
+        self.hover_link = None;
+        let link_mod = ui.input(|i| i.modifiers.command);
         if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::Text);
+            let link = match ui.input(|i| i.pointer.hover_pos()) {
+                Some(pos) if link_mod => {
+                    let origin = rect.min + Vec2::splat(PAD);
+                    self.link_at(self.cell_at(pos, origin, cw, rh).0)
+                }
+                _ => None,
+            };
+            match link {
+                Some((_, range)) => {
+                    self.hover_link = Some(range);
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                None => ui.ctx().set_cursor_icon(CursorIcon::Text),
+            }
         }
 
         // Taille de la grille d'après la place disponible.
@@ -220,8 +333,124 @@ impl Terminal {
             self.term.selection = None;
             self.term.scroll_display(Scroll::Bottom);
         }
-        self.paint(ui, rect, origin, &font, cw, rh, focused);
+        let highlight = self.search.as_ref().and_then(|s| s.current.clone());
+        self.paint(ui, rect, origin, &font, cw, rh, focused, pal, highlight.as_ref());
+        if self.search.is_some() {
+            self.search_bar(ui, rect);
+        }
         out
+    }
+
+    /// Barre de recherche, en haut à droite du terminal.
+    fn search_bar(&mut self, ui: &mut Ui, rect: Rect) {
+        let width = 340.0_f32.min(rect.width() - 8.0);
+        let bar = Rect::from_min_size(Pos2::new(rect.max.x - width - 4.0, rect.min.y + 4.0), Vec2::new(width, 34.0));
+        let (mut changed, mut older, mut newer, mut close) = (false, false, false, false);
+        ui.scope_builder(UiBuilder::new().max_rect(bar), |ui| {
+            let Some(s) = self.search.as_mut() else { return };
+            egui::Frame::popup(ui.style()).inner_margin(4.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(TextEdit::singleline(&mut s.query).hint_text("Rechercher").desired_width(150.0));
+                    if std::mem::take(&mut s.focus) {
+                        resp.request_focus();
+                    }
+                    changed = resp.changed();
+                    let (enter, shift, escape) =
+                        ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift, i.key_pressed(Key::Escape)));
+                    if resp.lost_focus() && enter {
+                        // Entrée : plus ancien ; Maj+Entrée : plus récent.
+                        if shift {
+                            newer = true;
+                        } else {
+                            older = true;
+                        }
+                        s.focus = true;
+                    }
+                    if resp.lost_focus() && escape {
+                        close = true;
+                    }
+                    older |= ui.small_button("⏶").on_hover_text("Plus ancien (Entrée)").clicked();
+                    newer |= ui.small_button("⏷").on_hover_text("Plus récent (Maj+Entrée)").clicked();
+                    if !s.query.is_empty() && s.current.is_none() {
+                        ui.colored_label(ui.visuals().warn_fg_color, "introuvable");
+                    }
+                    close |= ui.small_button("✖").on_hover_text("Fermer (Échap)").clicked();
+                });
+            });
+        });
+        if changed {
+            self.search_from_bottom();
+        }
+        if older {
+            self.search_step(Direction::Left);
+        }
+        if newer {
+            self.search_step(Direction::Right);
+        }
+        if close {
+            self.search = None;
+            self.focus_next = true;
+        }
+    }
+
+    /// Nouvelle recherche : le résultat le plus récent.
+    fn search_from_bottom(&mut self) {
+        let Some(s) = self.search.as_mut() else { return };
+        s.current = None;
+        s.regex = if s.query.is_empty() { None } else { RegexSearch::new(&escape_regex(&s.query)).ok() };
+        self.search_step(Direction::Left);
+    }
+
+    /// Résultat suivant vers le haut (`Left`, plus ancien) ou vers le bas.
+    fn search_step(&mut self, dir: Direction) {
+        let Self { term, search, .. } = self;
+        let Some(s) = search.as_mut() else { return };
+        let Some(regex) = s.regex.as_mut() else { return };
+        let origin = match (&s.current, dir) {
+            (Some(m), Direction::Left) => m.start().sub(term, Boundary::None, 1),
+            (Some(m), Direction::Right) => m.end().add(term, Boundary::None, 1),
+            (None, _) => Point::new(term.bottommost_line(), term.last_column()),
+        };
+        s.current = term.search_next(regex, origin, dir, CellSide::Left, None);
+        if let Some(m) = &s.current {
+            term.scroll_to_point(*m.start());
+        }
+    }
+
+    /// Lien à cette position : lien OSC 8 du programme, sinon adresse
+    /// `http(s)://` du texte (sur une ligne, même repliée).
+    fn link_at(&self, point: Point) -> Option<(String, Match)> {
+        let grid = self.term.grid();
+        let cell = &grid[point.line][point.column];
+        if let Some(link) = cell.hyperlink() {
+            let same = |c: usize| grid[point.line][Column(c)].hyperlink().is_some_and(|h| h == link);
+            let mut start = point.column.0;
+            while start > 0 && same(start - 1) {
+                start -= 1;
+            }
+            let mut end = point.column.0;
+            while end < self.cols - 1 && same(end + 1) {
+                end += 1;
+            }
+            let range = Point::new(point.line, Column(start))..=Point::new(point.line, Column(end));
+            return Some((link.uri().to_string(), range));
+        }
+        let first = self.term.line_search_left(point);
+        let last = self.term.line_search_right(point);
+        let mut cells: Vec<(Point, char)> = Vec::new();
+        for line in first.line.0..=last.line.0 {
+            for col in 0..self.cols {
+                let c = &grid[Line(line)][Column(col)];
+                if !c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    cells.push((Point::new(Line(line), Column(col)), c.c));
+                }
+            }
+        }
+        let chars: Vec<char> = cells.iter().map(|(_, c)| *c).collect();
+        let i = cells.iter().position(|(p, _)| *p == point)?;
+        let range = find_urls(&chars).into_iter().find(|r| r.contains(&i))?;
+        let url: String = chars[range.clone()].iter().collect();
+        Some((url, cells[range.start].0..=cells[range.end - 1].0))
     }
 
     fn cell_at(&self, pos: Pos2, origin: Pos2, cw: f32, rh: f32) -> (Point, CellSide) {
@@ -261,6 +490,13 @@ impl Terminal {
         }
         let Some(pos) = resp.interact_pointer_pos() else { return out };
         let (point, side) = self.cell_at(pos, origin, cw, rh);
+        if resp.clicked()
+            && ui.input(|i| i.modifiers.command)
+            && let Some((url, _)) = self.link_at(point)
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            return out;
+        }
         if resp.double_clicked() {
             self.term.selection = Some(Selection::new(SelectionType::Semantic, point, side));
         } else if resp.drag_started() {
@@ -286,6 +522,11 @@ impl Terminal {
             }
             if ui.button("📥 Coller").clicked() {
                 self.request_paste(ui.ctx());
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(format!("🔍 Rechercher   {}", search_shortcut_label())).clicked() {
+                self.open_search();
                 ui.close();
             }
         });
@@ -366,8 +607,23 @@ impl Terminal {
                         self.request_paste(ui.ctx());
                         continue;
                     }
-                    if modifiers.ctrl && !modifiers.shift && matches!(key, Key::Plus | Key::Equals | Key::Minus) {
-                        self.zoom(if key == Key::Minus { -1.0 } else { 1.0 });
+                    // Zoom : Cmd (macOS) ou Ctrl avec +, − ou 0, pour tous les terminaux.
+                    if (modifiers.command || modifiers.ctrl)
+                        && !modifiers.shift
+                        && matches!(key, Key::Plus | Key::Equals | Key::Minus | Key::Num0)
+                    {
+                        let mut prefs = TermPrefs::get(ui.ctx());
+                        prefs.font_size = match key {
+                            Key::Num0 => TERMINAL_FONT_SIZE,
+                            Key::Minus => prefs.font_size - 1.0,
+                            _ => prefs.font_size + 1.0,
+                        }
+                        .clamp(*TERMINAL_FONT_RANGE.start(), *TERMINAL_FONT_RANGE.end());
+                        prefs.set(ui.ctx());
+                        continue;
+                    }
+                    if key == Key::F && is_search_shortcut(modifiers) {
+                        self.open_search();
                         continue;
                     }
                     if modifiers.alt && !modifiers.ctrl {
@@ -387,9 +643,20 @@ impl Terminal {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint(&self, ui: &Ui, rect: Rect, origin: Pos2, font: &FontId, cw: f32, rh: f32, focused: bool) {
+    fn paint(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        origin: Pos2,
+        font: &FontId,
+        cw: f32,
+        rh: f32,
+        focused: bool,
+        pal: &Palette,
+        highlight: Option<&Match>,
+    ) {
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, DEFAULT_BG);
+        painter.rect_filled(rect, 0.0, pal.bg);
         let content = self.term.renderable_content();
         let offset = content.display_offset;
         let colors = content.colors;
@@ -406,15 +673,18 @@ impl Terminal {
             }
             let Ok(line) = usize::try_from(cell.point.line.0 + offset as i32) else { continue };
             let col = cell.point.column.0;
-            let mut fg = resolve(cell.fg, colors, flags, true);
-            let mut bg = resolve(cell.bg, colors, flags, false);
+            let mut fg = resolve(cell.fg, colors, flags, true, pal);
+            let mut bg = resolve(cell.bg, colors, flags, false, pal);
             let selected = selection.is_some_and(|s| s.contains(cell.point));
             let is_cursor = show_cursor && focused && cell.point == cursor;
             if flags.contains(Flags::INVERSE) ^ selected ^ is_cursor {
                 std::mem::swap(&mut fg, &mut bg);
                 if is_cursor && !selected {
-                    bg = CURSOR;
+                    bg = pal.cursor;
                 }
+            }
+            if highlight.is_some_and(|m| m.contains(&cell.point)) {
+                (fg, bg) = (MATCH_FG, MATCH_BG);
             }
             if flags.contains(Flags::HIDDEN) {
                 fg = bg;
@@ -447,7 +717,7 @@ impl Terminal {
         for (line, col, text, fg, bg, flags) in runs {
             let pos = origin + Vec2::new(col as f32 * cw, line as f32 * rh);
             let width = text.chars().count().max(1) as f32 * cw;
-            if bg != DEFAULT_BG {
+            if bg != pal.bg {
                 painter.rect_filled(Rect::from_min_size(pos, Vec2::new(width, rh)), 0.0, bg);
             }
             if text.trim().is_empty() {
@@ -475,9 +745,26 @@ impl Terminal {
             painter.rect_stroke(
                 Rect::from_min_size(pos, Vec2::new(cw, rh)),
                 0.0,
-                Stroke::new(1.0, CURSOR),
+                Stroke::new(1.0, pal.cursor),
                 egui::StrokeKind::Inside,
             );
+        }
+        // Lien survolé : souligné, cellule par cellule (il peut être replié).
+        if let Some(link) = &self.hover_link {
+            let content_offset = self.term.grid().display_offset() as i32;
+            for line in link.start().line.0..=link.end().line.0 {
+                let Ok(row) = usize::try_from(line + content_offset) else { continue };
+                if row >= self.rows {
+                    continue;
+                }
+                let first = if line == link.start().line.0 { link.start().column.0 } else { 0 };
+                let last = if line == link.end().line.0 { link.end().column.0 } else { self.cols - 1 };
+                let y = origin.y + (row as f32 + 1.0) * rh - 1.0;
+                painter.line_segment(
+                    [Pos2::new(origin.x + first as f32 * cw, y), Pos2::new(origin.x + (last + 1) as f32 * cw, y)],
+                    Stroke::new(1.0, pal.fg),
+                );
+            }
         }
         if offset > 0 {
             let text = format!("historique : {offset} ligne(s) plus haut");
@@ -493,14 +780,20 @@ impl Terminal {
 }
 
 /// Couleur d'une cellule. Le gras éclaircit les 8 couleurs de base.
-fn resolve(color: AnsiColor, colors: &alacritty_terminal::term::color::Colors, flags: Flags, fg: bool) -> Color32 {
+fn resolve(
+    color: AnsiColor,
+    colors: &alacritty_terminal::term::color::Colors,
+    flags: Flags,
+    fg: bool,
+    pal: &Palette,
+) -> Color32 {
     let rgb = |r: Rgb| Color32::from_rgb(r.r, r.g, r.b);
     let indexed = |i: usize| -> Color32 {
         if let Some(c) = colors[i] {
             return rgb(c);
         }
         match i {
-            0..16 => BASE16[i],
+            0..16 => pal.base[i],
             16..232 => {
                 let i = i - 16;
                 let v = |n: usize| if n == 0 { 0 } else { (55 + n * 40) as u8 };
@@ -510,7 +803,7 @@ fn resolve(color: AnsiColor, colors: &alacritty_terminal::term::color::Colors, f
                 let g = (8 + (i - 232) * 10) as u8;
                 Color32::from_gray(g)
             }
-            _ => DEFAULT_FG,
+            _ => pal.fg,
         }
     };
     let c = match color {
@@ -522,10 +815,10 @@ fn resolve(color: AnsiColor, colors: &alacritty_terminal::term::color::Colors, f
         AnsiColor::Named(n) => {
             let i = n as usize;
             match n {
-                NamedColor::Foreground | NamedColor::BrightForeground => colors[i].map(rgb).unwrap_or(DEFAULT_FG),
-                NamedColor::Background => colors[i].map(rgb).unwrap_or(DEFAULT_BG),
-                NamedColor::Cursor => colors[i].map(rgb).unwrap_or(CURSOR),
-                NamedColor::DimForeground => dim(colors[i].map(rgb).unwrap_or(DEFAULT_FG)),
+                NamedColor::Foreground | NamedColor::BrightForeground => colors[i].map(rgb).unwrap_or(pal.fg),
+                NamedColor::Background => colors[i].map(rgb).unwrap_or(pal.bg),
+                NamedColor::Cursor => colors[i].map(rgb).unwrap_or(pal.cursor),
+                NamedColor::DimForeground => dim(colors[i].map(rgb).unwrap_or(pal.fg)),
                 _ if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
                     dim(indexed(i - NamedColor::DimBlack as usize))
                 }
@@ -535,6 +828,63 @@ fn resolve(color: AnsiColor, colors: &alacritty_terminal::term::color::Colors, f
         }
     };
     if fg && flags.contains(Flags::DIM) { dim(c) } else { c }
+}
+
+/// Raccourci de la recherche : Cmd+F sous macOS ; ailleurs Ctrl+Maj+F
+/// (Ctrl+F reste au shell).
+fn is_search_shortcut(m: Modifiers) -> bool {
+    if cfg!(target_os = "macos") { m.mac_cmd && !m.ctrl } else { m.ctrl && m.shift && !m.alt }
+}
+
+fn search_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") { "Cmd+F" } else { "Ctrl+Maj+F" }
+}
+
+/// Texte cherché tel quel : la ponctuation ASCII est échappée pour la regex.
+fn escape_regex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for c in text.chars() {
+        if c.is_ascii_punctuation() {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Adresses `http://` et `https://` dans une suite de caractères (indices).
+fn find_urls(chars: &[char]) -> Vec<std::ops::Range<usize>> {
+    let starts_with = |i: usize, p: &str| p.chars().enumerate().all(|(k, c)| chars.get(i + k) == Some(&c));
+    let allowed = |c: char| !c.is_whitespace() && !c.is_control() && !matches!(c, '<' | '>' | '"' | '`' | '{' | '}' | '|' | '\\' | '^');
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !(starts_with(i, "https://") || starts_with(i, "http://")) {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < chars.len() && allowed(chars[end]) {
+            end += 1;
+        }
+        // Ponctuation finale (fin de phrase, parenthèse fermante sans ouvrante).
+        while end > i {
+            let c = chars[end - 1];
+            let opens = chars[i..end].iter().filter(|&&x| x == '(').count();
+            let closes = chars[i..end].iter().filter(|&&x| x == ')').count();
+            if matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | ']') || (c == ')' && closes > opens) {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let scheme = if starts_with(i, "https://") { 8 } else { 7 };
+        if end > i + scheme {
+            out.push(i..end);
+        }
+        i = end.max(i + 1);
+    }
+    out
 }
 
 fn dim(c: Color32) -> Color32 {
@@ -627,6 +977,73 @@ mod tests {
         assert_eq!(lines[2].trim_end(), "rouge");
         t.clear();
         assert!(t.all_text().trim().is_empty());
+    }
+
+    fn urls(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        find_urls(&chars).into_iter().map(|r| chars[r].iter().collect()).collect()
+    }
+
+    #[test]
+    fn url_detection() {
+        assert_eq!(urls("voir https://exemple.org/page."), ["https://exemple.org/page"]);
+        assert_eq!(urls("(http://a.b/c) et https://x.y/z?q=1&r=2"), ["http://a.b/c", "https://x.y/z?q=1&r=2"]);
+        assert_eq!(urls("https://fr.wikipedia.org/wiki/Rust_(langage)"), ["https://fr.wikipedia.org/wiki/Rust_(langage)"]);
+        assert_eq!(urls("<https://exemple.org>"), ["https://exemple.org"]);
+        assert!(urls("https:// rien http://").is_empty());
+    }
+
+    #[test]
+    fn link_under_point() {
+        let mut t = Terminal::new();
+        t.feed(b"lien : https://exemple.org/doc fin");
+        let at = |col: usize| t.link_at(Point::new(Line(0), Column(col))).map(|(u, _)| u);
+        assert_eq!(at(10).as_deref(), Some("https://exemple.org/doc"));
+        assert_eq!(at(2), None);
+        // Lien OSC 8 : texte affiché différent de l'adresse.
+        t.feed(b"\r\n\x1b]8;;https://cible.example/\x1b\\ici\x1b]8;;\x1b\\ suite");
+        let link = t.link_at(Point::new(Line(1), Column(1)));
+        assert_eq!(link.map(|(u, r)| (u, r.end().column.0)), Some(("https://cible.example/".to_string(), 2)));
+    }
+
+    #[test]
+    fn search_walks_history() {
+        let mut t = Terminal::new();
+        for i in 0..60 {
+            t.feed(format!("ligne {i} {}\r\n", if i % 20 == 5 { "Cible" } else { "" }).as_bytes());
+        }
+        t.open_search();
+        t.search.as_mut().unwrap().query = "cible".into();
+        t.search_from_bottom();
+        let line_of = |t: &Terminal| {
+            let m = t.search.as_ref().unwrap().current.clone().expect("résultat");
+            t.term.bounds_to_string(Point::new(m.start().line, Column(0)), Point::new(m.start().line, Column(12)))
+        };
+        assert!(line_of(&t).starts_with("ligne 45"), "le plus récent d'abord : {}", line_of(&t));
+        t.search_step(Direction::Left);
+        assert!(line_of(&t).starts_with("ligne 25"));
+        t.search_step(Direction::Right);
+        assert!(line_of(&t).starts_with("ligne 45"));
+        // Ponctuation cherchée telle quelle.
+        t.feed(b"a.b axb\r\n");
+        t.search.as_mut().unwrap().query = "a.b".into();
+        t.search_from_bottom();
+        let m = t.search.as_ref().unwrap().current.clone().unwrap();
+        assert_eq!(m.start().column.0, 0);
+        assert_eq!(escape_regex("a.b(c)"), "a\\.b\\(c\\)");
+    }
+
+    #[test]
+    fn zoom_changes_shared_prefs() {
+        let ctx = egui::Context::default();
+        let mut t = Terminal::new();
+        let keys = KeyOpts { enter: b"\r", ctrl_v_pastes: false };
+        t.grab_focus();
+        typed(&ctx, &mut t, keys, Modifiers::NONE, vec![]);
+        typed(&ctx, &mut t, keys, Modifiers::COMMAND, vec![key(Key::Equals, Modifiers::COMMAND)]);
+        assert_eq!(TermPrefs::get(&ctx).font_size, TERMINAL_FONT_SIZE + 1.0);
+        typed(&ctx, &mut t, keys, Modifiers::COMMAND, vec![key(Key::Num0, Modifiers::COMMAND)]);
+        assert_eq!(TermPrefs::get(&ctx).font_size, TERMINAL_FONT_SIZE);
     }
 
     #[test]

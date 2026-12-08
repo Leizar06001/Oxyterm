@@ -137,6 +137,24 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
+      # Signature des empreintes : la mise à jour intégrée refuse une version
+      # non signée par la clé du dépôt (.github/minisign.pub).
+      - name: Signature (minisign)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::Secret MINISIGN_SECRET_KEY absent (Settings > Secrets and variables > Actions)"
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          key="$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          minisign -S -s "$key" -m dist/SHA256SUMS -t "Oxyterm $GITHUB_REF_NAME"
+          rm -f "$key"
+          minisign -V -p .github/minisign.pub -m dist/SHA256SUMS
+
       - name: Version GitHub
         env:
           GH_TOKEN: ${{ github.token }}

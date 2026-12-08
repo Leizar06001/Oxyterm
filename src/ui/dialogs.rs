@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, Id, Key, RichText, TextEdit, Ui};
 
-use crate::config::{AuthMethod, SerialProfile, ServerProfile, Settings, local_username};
+use crate::config::{AuthMethod, SerialProfile, ServerProfile, Settings, TERMINAL_FONT_RANGE, TermTheme, local_username};
 use crate::fsentry::{self, FileEntry};
 use crate::prompt::{ConflictChoice, HostKeyDecision, PromptKind, PromptReply};
 use crate::serial::{self, BAUD_RATES, LineEnding, PortInfo};
@@ -323,6 +323,9 @@ pub struct PrefsForm {
     pub editor: String,
     pub timeout: String,
     pub check_updates: bool,
+    pub restore_tabs: bool,
+    pub font_size: f32,
+    pub theme: TermTheme,
     pub error: Option<String>,
 }
 
@@ -332,6 +335,9 @@ impl PrefsForm {
             editor: settings.editor.clone(),
             timeout: settings.connect_timeout_secs.to_string(),
             check_updates: settings.check_updates,
+            restore_tabs: settings.restore_tabs,
+            font_size: settings.terminal_font_size,
+            theme: settings.terminal_theme,
             error: None,
         }
     }
@@ -358,7 +364,7 @@ pub enum DialogResult {
     Keep,
     Close,
     SaveServer { profile: ServerProfile, connect: bool },
-    SavePreferences { editor: String, timeout: u64, check_updates: bool },
+    SavePreferences { editor: String, timeout: u64, check_updates: bool, font_size: f32, theme: TermTheme, restore_tabs: bool },
     DeleteServer(u64),
     Mkdir { tab: u64, side: Side, path: PathBuf },
     Rename { tab: u64, side: Side, from: PathBuf, to: PathBuf },
@@ -527,6 +533,22 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                     ui.label("Délai de connexion (s)");
                     ui.add(TextEdit::singleline(&mut form.timeout).desired_width(60.0));
                     ui.end_row();
+                    ui.label("Terminal : couleurs");
+                    egui::ComboBox::from_id_salt("prefs-theme").selected_text(form.theme.label()).show_ui(ui, |ui| {
+                        for t in TermTheme::ALL {
+                            ui.selectable_value(&mut form.theme, t, t.label());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Terminal : police");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut form.font_size).range(TERMINAL_FONT_RANGE).speed(0.2).suffix(" pt"));
+                        ui.weak("(aussi Cmd/Ctrl + / − / 0 dans un terminal)");
+                    });
+                    ui.end_row();
+                    ui.label("Au lancement");
+                    ui.checkbox(&mut form.restore_tabs, "Rouvrir les onglets ouverts à la fermeture");
+                    ui.end_row();
                     ui.label("Mises à jour");
                     ui.checkbox(&mut form.check_updates, "Rechercher une nouvelle version au lancement (sur GitHub)");
                     ui.end_row();
@@ -544,6 +566,9 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                                     editor: form.editor.trim().to_string(),
                                     timeout: t,
                                     check_updates: form.check_updates,
+                                    font_size: form.font_size.round(),
+                                    theme: form.theme,
+                                    restore_tabs: form.restore_tabs,
                                 };
                             }
                             _ => form.error = Some("Délai : nombre de secondes entre 1 et 600.".into()),

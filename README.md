@@ -17,7 +17,9 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   Import en lecture seule des hôtes de `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`).
 - **Connexion rapide** : `utilisateur@hôte:port` dans la barre du haut ou sur l'accueil.
 - **Onglets** : clic du milieu pour fermer, clic droit pour reconnecter, dupliquer ou fermer les
-  autres ; Ctrl+Tab et Ctrl+Maj+Tab pour passer de l'un à l'autre.
+  autres ; Ctrl+Tab et Ctrl+Maj+Tab pour passer de l'un à l'autre. Les onglets ouverts à la
+  fermeture (fichiers avec leurs dossiers, terminaux, ports série) sont rouverts au lancement
+  suivant, y compris après une mise à jour (désactivable dans Fichier → Préférences).
 - **Authentification** : agent SSH (toutes les clés chargées sont essayées), clé privée (phrase de
   passe demandée si nécessaire), mot de passe, keyboard-interactive (OTP / 2FA). Le mode
   « Automatique » essaie dans l'ordre : clé du profil, agent, `~/.ssh/id_*`, mot de passe.
@@ -28,6 +30,8 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
 - **Deux volets côte à côte**, chacun affichant cet ordinateur ou n'importe quel serveur
   (liste en haut du volet, ou clic droit sur un serveur → « Afficher dans le volet gauche / droit ») :
   - barre de chemin éditable, dossier parent, dossier personnel, actualisation ;
+  - ⭐ dossiers favoris, propres à chaque serveur enregistré et à cet ordinateur : aller à un
+    favori, ajouter ou retirer le dossier affiché ;
   - colonnes triables (nom, taille, date, droits), redimensionnables sauf « Nom » qui prend la
     place restante ; dans un volet étroit, toutes les colonnes restent et la liste défile
     horizontalement (Maj + molette, ou glisser à deux doigts sur un pavé tactile) ;
@@ -54,7 +58,9 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   - double-clic sur un fichier, boutons Envoyer / Télécharger / Copier ;
   - file d'attente avec progression, débit, temps restant, annulation et relance ;
   - conservation des dates de modification et des droits ;
-  - téléchargement dans un fichier `.part` renommé à la fin ;
+  - téléchargement dans un fichier `.part` renommé à la fin ; si la connexion est perdue, ce
+    début est gardé et « Relancer » reprend le téléchargement à sa suite (si le fichier distant
+    n'a pas changé entre-temps) ;
   - si le fichier existe : demander, écraser, ignorer, ou écraser s'il est différent.
 - Les transferts passent par **une connexion SSH dédiée** : la navigation reste fluide pendant
   un gros transfert.
@@ -78,6 +84,12 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
     alternatif (`vim`, `htop`, `less`), collage encadré, titre de fenêtre, historique de 10 000
     lignes, molette transmise aux programmes plein écran ;
   - la taille du terminal suit celle de la fenêtre ;
+  - police : Cmd/Ctrl + `+` / `−` / `0` (commune à tous les terminaux et enregistrée) ; couleurs :
+    Sombre, Clair, Solarized ou Gruvbox (Fichier → Préférences) ;
+  - recherche dans l'historique : Cmd+F sous macOS, Ctrl+Maj+F ailleurs (Ctrl+F reste au shell),
+    ou clic droit → Rechercher ; Entrée pour le résultat plus ancien, Maj+Entrée plus récent ;
+  - liens : Cmd/Ctrl + clic ouvre une adresse `http(s)://` ou un lien OSC 8 (soulignés au survol
+    avec Cmd/Ctrl) ;
   - « Relancer » (ou Entrée une fois la session terminée) rouvre une session sans redemander le
     mot de passe ; « Fichiers » ouvre le même serveur dans un onglet SFTP ;
   - si l'affichage ne suit pas (un `cat` énorme), le serveur est freiné au lieu de remplir la
@@ -109,9 +121,11 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   redémarrent alors, comme avec tout autre logiciel de terminal.
 - **Mises à jour** : au lancement (puis une fois par jour), Oxyterm regarde sur GitHub si une
   version plus récente est publiée ; si oui, un bouton « ⬆ Oxyterm X.Y.Z » apparaît dans la barre
-  de menus. « Télécharger et installer » récupère le fichier de cette plateforme, vérifie son
-  empreinte SHA-256 et remplace le programme (ou `Oxyterm.app` sous macOS) ; « Redémarrer
-  maintenant » lance la nouvelle version. Aide → « Rechercher les mises à jour… » vérifie à la
+  de menus. « Télécharger et installer » récupère le fichier de cette plateforme, vérifie la
+  signature des empreintes (minisign, clé publique `.github/minisign.pub` intégrée au programme)
+  puis l'empreinte SHA-256 du fichier, et remplace le programme (ou `Oxyterm.app` sous macOS) ;
+  « Redémarrer maintenant » lance la nouvelle version. « Ignorer cette version » : elle n'est
+  plus signalée au lancement. Aide → « Rechercher les mises à jour… » vérifie à la
   demande ; la vérification au lancement se désactive dans Fichier → Préférences. Le programme
   doit pouvoir écrire dans son propre dossier (sinon, la page de la version est proposée).
 
@@ -163,6 +177,12 @@ est une image disque contenant `Oxyterm.app`, qui n'a besoin de rien d'autre.
 
 ### Publier une version
 
+Une seule fois : le secret GitHub `MINISIGN_SECRET_KEY` (Settings → Secrets and variables →
+Actions) contient la clé secrète minisign dont `.github/minisign.pub` est la clé publique. Sans
+lui, la publication échoue : les programmes installés refusent une version non signée. Garder une
+copie de cette clé en lieu sûr ; si elle est perdue, une nouvelle paire impose une installation
+manuelle de la version qui l'introduit.
+
 1. Changer `version` dans `Cargo.toml` (par exemple `0.2.0`), puis commit.
 2. `git tag v0.2.0 && git push origin v0.2.0`
 
@@ -176,6 +196,7 @@ La CI compile les trois plateformes puis crée la version GitHub « Oxyterm 0.2.
 | `Oxyterm-0.2.0-macos-arm64.dmg` | image disque macOS, pour une première installation |
 | `Oxyterm-macos-arm64.zip` | `Oxyterm.app` zippée, pour la mise à jour intégrée |
 | `SHA256SUMS` | empreintes des fichiers |
+| `SHA256SUMS.minisig` | signature des empreintes |
 
 La publication échoue si le tag ne correspond pas à la version de `Cargo.toml`. Les programmes
 déjà installés la proposent dès leur prochaine vérification. La mise à jour intégrée cherche ces
@@ -233,6 +254,9 @@ connect_timeout_secs = 15
 editor = "code -n"             # vide : application par défaut (xdg-open)
 terminal_position = "right"    # right | bottom : terminal à côté des fichiers
 check_updates = true           # recherche d'une nouvelle version sur GitHub au lancement
+restore_tabs = true            # rouvrir au lancement les onglets ouverts à la fermeture
+terminal_font_size = 13.0
+terminal_theme = "dark"        # dark | light | solarized | gruvbox
 # known_hosts = "/chemin/vers/known_hosts"   # défaut : ~/.ssh/known_hosts
 
 [[server]]

@@ -68,6 +68,8 @@ pub enum PaneAction {
     /// Modifier un fichier distant avec l'éditeur local.
     Edit(FileEntry),
     CopyPath(PathBuf),
+    AddBookmark(PathBuf),
+    RemoveBookmark(PathBuf),
 }
 
 pub struct PaneState {
@@ -99,6 +101,9 @@ pub struct PaneOpts<'a> {
     pub transfer_tip: &'a str,
     pub show_hidden: bool,
     pub active: bool,
+    /// Dossiers favoris de ce que montre le volet (`None` : serveur non
+    /// enregistré, sans favoris).
+    pub bookmarks: Option<&'a [String]>,
 }
 
 impl PaneState {
@@ -187,6 +192,40 @@ fn tool_button(ui: &mut Ui, enabled: bool, icon: &str, tip: &str) -> bool {
         .clicked()
 }
 
+/// Bouton des favoris : aller à un dossier favori, ajouter ou retirer
+/// le dossier affiché.
+fn bookmarks_button(ui: &mut Ui, pane: &PaneState, opts: &PaneOpts, actions: &mut Vec<PaneAction>) {
+    let tip = if opts.bookmarks.is_some() { "Dossiers favoris" } else { "Favoris : enregistrez d'abord ce serveur" };
+    let resp = ui
+        .add_enabled(opts.enabled && opts.bookmarks.is_some(), egui::Button::new("⭐").min_size(egui::vec2(26.0, 22.0)))
+        .on_hover_text(tip)
+        .on_disabled_hover_text(tip);
+    let Some(list) = opts.bookmarks else { return };
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(220.0);
+        let current = pane.path.to_string_lossy().into_owned();
+        for b in list {
+            if ui.selectable_label(*b == current, format!("📁 {b}")).clicked() {
+                actions.push(PaneAction::Navigate(PathBuf::from(b)));
+                ui.close();
+            }
+        }
+        if list.is_empty() {
+            ui.weak("Aucun favori");
+        }
+        ui.separator();
+        let known = list.contains(&current);
+        if !known && ui.button("⭐ Ajouter ce dossier").clicked() {
+            actions.push(PaneAction::AddBookmark(pane.path.clone()));
+            ui.close();
+        }
+        if known && ui.button("🗑 Retirer ce dossier").clicked() {
+            actions.push(PaneAction::RemoveBookmark(pane.path.clone()));
+            ui.close();
+        }
+    });
+}
+
 fn transfer_label(pane: &PaneState, opts: &PaneOpts, n: usize) -> String {
     match pane.side {
         Side::Left => format!("{} ({n}) ➡", opts.verb),
@@ -247,6 +286,7 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
         if tool_button(ui, enabled, "➕", "Nouveau dossier") {
             actions.push(PaneAction::NewFolder);
         }
+        bookmarks_button(ui, pane, opts, &mut actions);
         let resp = ui.add_enabled(
             enabled,
             TextEdit::singleline(&mut pane.path_edit)

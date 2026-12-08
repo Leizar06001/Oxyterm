@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -578,6 +578,14 @@ impl<'a> JobRun<'a> {
         self.notify_throttled();
     }
 
+    /// Octets déjà présents (reprise d'un téléchargement) : comptés comme
+    /// faits, sans fausser la vitesse affichée.
+    fn skip_bytes(&mut self, n: u64) {
+        self.job.lock().done_bytes += n;
+        self.sample_bytes += n;
+        self.notify_throttled();
+    }
+
     fn record_error(&mut self, msg: String) {
         self.job.lock().errors.push(msg);
         (self.ctx.notify)();
@@ -992,7 +1000,20 @@ impl<'a> JobRun<'a> {
         let mut remote = sftp
             .open(src)
             .map_err(|e| FileError::Skip(format!("{} : {}", src.display(), ssh::describe(&e))))?;
-        let mut local = fs::File::create(&part).map_err(|e| FileError::Skip(format!("{} : {e}", part.display())))?;
+        // Début déjà téléchargé par une tentative interrompue : on continue
+        // après lui.
+        let resume = fs::metadata(&part).ok().and_then(|m| resume_offset(m.len(), crate::sys::mtime(&m), size, mtime));
+        let opened = match resume {
+            Some(offset) => remote
+                .seek(SeekFrom::Start(offset))
+                .and_then(|_| fs::OpenOptions::new().append(true).open(&part))
+                .map(|f| (f, offset)),
+            None => fs::File::create(&part).map(|f| (f, 0)),
+        };
+        let (mut local, offset) = opened.map_err(|e| FileError::Skip(format!("{} : {e}", part.display())))?;
+        if offset > 0 {
+            self.skip_bytes(offset);
+        }
         let mut buf = vec![0u8; CHUNK];
         let fail = |part: &Path, msg: String| {
             let _ = fs::remove_file(part);
@@ -1008,7 +1029,13 @@ impl<'a> JobRun<'a> {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(fail(&part, format!("Lecture de {} : {e}", src.display()))),
+                // Connexion perdue : le début reste, « Relancer » reprendra à sa suite.
+                Err(e) => {
+                    return Err(FileError::Skip(format!(
+                        "Lecture de {} : {e} (« Relancer » reprendra le téléchargement)",
+                        src.display()
+                    )));
+                }
             };
             if let Err(e) = local.write_all(&buf[..n]) {
                 return Err(fail(&part, format!("Écriture de {} : {e}", dst.display())));
@@ -1025,10 +1052,42 @@ impl<'a> JobRun<'a> {
             let _ = local.set_modified(UNIX_EPOCH + Duration::from_secs(t as u64));
         }
         drop(local);
+        // Une reprise doit donner exactement la taille attendue ; sinon le
+        // fichier a changé entre-temps et la prochaine tentative repart de zéro.
+        let got = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if offset > 0 && got != size {
+            return Err(fail(&part, format!("{} : reprise incohérente ({got} octets sur {size})", src.display())));
+        }
         fs::rename(&part, dst).map_err(|e| fail(&part, format!("Renommage vers {} : {e}", dst.display())))?;
         if self.job.mode != ConflictMode::Policy {
             self.job.lock().remote_stamp = Some((size, mtime));
         }
         Ok(true)
+    }
+}
+
+/// Reprise d'un téléchargement interrompu : position où reprendre si le
+/// fichier partiel (`part_len` octets, modifié à `part_mtime`) est plus court
+/// que le fichier distant et que celui-ci n'a pas changé depuis.
+fn resume_offset(part_len: u64, part_mtime: i64, size: u64, remote_mtime: Option<i64>) -> Option<u64> {
+    let unchanged = remote_mtime.is_some_and(|m| m <= part_mtime);
+    (part_len > 0 && part_len < size && unchanged).then_some(part_len)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_rules() {
+        // Début de 400 octets sur 1000, fichier distant inchangé depuis.
+        assert_eq!(resume_offset(400, 2_000, 1_000, Some(1_000)), Some(400));
+        // Fichier distant modifié après le début du téléchargement.
+        assert_eq!(resume_offset(400, 2_000, 1_000, Some(3_000)), None);
+        // Date distante inconnue, partiel vide ou complet : on repart de zéro.
+        assert_eq!(resume_offset(400, 2_000, 1_000, None), None);
+        assert_eq!(resume_offset(0, 2_000, 1_000, Some(1_000)), None);
+        assert_eq!(resume_offset(1_000, 2_000, 1_000, Some(1_000)), None);
     }
 }

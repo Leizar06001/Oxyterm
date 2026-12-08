@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, DragAndDrop, Id, Layout, RichText, TextEdit, Ui};
 
-use crate::config::{Config, ConflictPolicy, SerialProfile, ServerProfile, TermPosition, home_dir, parse_ssh_config};
+use crate::config::{
+    Config, ConflictPolicy, OpenTab, SerialProfile, ServerProfile, TermPosition, home_dir, parse_ssh_config,
+};
 use crate::fsentry;
 use crate::secrets::SecretId;
 use crate::serial::PortInfo;
@@ -35,6 +37,7 @@ use pane::{DragPayload, PaneAction, PaneOpts, Side};
 use tab::{ConnState, LogLevel, LogLine, RemoteSide, SessionTab};
 use serial_tab::SerialTab;
 use term_tab::{TermTab, TermTarget};
+use terminal::TermPrefs;
 use tunnels::{TunnelAction, Tunnels};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -227,6 +230,10 @@ impl OxyApp {
                 app.tunnels.push_log(LogLevel::Error, e);
             }
         }
+        TermPrefs { font_size: app.config.settings.terminal_font_size, theme: app.config.settings.terminal_theme }.set(&ctx);
+        if app.config.settings.restore_tabs {
+            app.restore_tabs();
+        }
         // Débogage : OXYTERM_TUNNELS=1 ouvre la page des tunnels.
         app.tunnels_page = std::env::var_os("OXYTERM_TUNNELS").is_some();
         // Débogage : OXYTERM_SERIAL=/dev/ttyUSB0 ouvre ce port dans un onglet série.
@@ -267,6 +274,116 @@ impl OxyApp {
 
     fn set_flash(&mut self, msg: impl Into<String>, error: bool) {
         self.flash = Some((msg.into(), error, Instant::now()));
+    }
+
+    /// Onglets ouverts, pour les rouvrir au prochain lancement. Les serveurs
+    /// de connexion rapide (non enregistrés) ne sont pas repris.
+    fn snapshot_tabs(&self) -> Vec<OpenTab> {
+        let mut out = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            // `None` : serveur non enregistré, l'onglet n'est pas repris.
+            let server = |s: Side| match &t.pane(s).remote {
+                None => Some(None),
+                Some(r) if r.profile.id != 0 => Some(Some(r.profile.id)),
+                Some(_) => None,
+            };
+            let (Some(left), Some(right)) = (server(Side::Left), server(Side::Right)) else { continue };
+            let dir = |s: Side| t.pane(s).view.path.to_string_lossy().into_owned();
+            out.push(OpenTab::Files {
+                left,
+                right,
+                left_dir: dir(Side::Left),
+                right_dir: dir(Side::Right),
+                terminal: t.term.is_some() && t.term_visible,
+                active: self.active_console.is_none() && self.active == Some(i),
+            });
+        }
+        for (i, c) in self.consoles.iter().enumerate() {
+            let active = self.active_console == Some(i);
+            match c {
+                Console::Shell(t) => match &t.target {
+                    TermTarget::Local => out.push(OpenTab::Terminal { server: None, active }),
+                    TermTarget::Ssh(p) if p.id != 0 => out.push(OpenTab::Terminal { server: Some(p.id), active }),
+                    #[allow(unreachable_patterns)]
+                    _ => {}
+                },
+                Console::Serial(t) => out.push(OpenTab::Serial {
+                    profile: t.profile.as_ref().map(|(id, _)| *id),
+                    port: t.settings.port.clone(),
+                    active,
+                }),
+            }
+        }
+        out
+    }
+
+    /// Rouvre les onglets de la dernière fermeture (serveurs et
+    /// configurations série supprimés depuis : ignorés).
+    fn restore_tabs(&mut self) {
+        let saved = self.config.open_tabs.clone();
+        let mut focus: Option<Result<usize, usize>> = None; // Ok : fichiers, Err : console
+        for tab in &saved {
+            match tab {
+                OpenTab::Files { left, right, left_dir, right_dir, terminal, .. } => {
+                    let profile = |id: &Option<u64>, dir: &str| match id {
+                        None => Some(None),
+                        Some(id) => self.config.server(*id).cloned().map(|mut p| {
+                            if !dir.is_empty() {
+                                p.remote_dir = dir.to_string();
+                            }
+                            Some(p)
+                        }),
+                    };
+                    let (Some(l), Some(r)) = (profile(left, left_dir), profile(right, right_dir)) else { continue };
+                    self.open_tab(l, r);
+                    let Some(t) = self.tabs.last_mut() else { continue };
+                    for (side, dir) in [(Side::Left, left_dir), (Side::Right, right_dir)] {
+                        if t.pane(side).is_local() && !dir.is_empty() && std::path::Path::new(dir).is_dir() {
+                            t.navigate_local(side, PathBuf::from(dir));
+                        }
+                    }
+                    if *terminal {
+                        if left.is_some() || right.is_some() {
+                            t.term_on_connect = true;
+                        } else {
+                            let _ = t.open_terminal(None);
+                        }
+                    }
+                    if tab.is_active() {
+                        focus = Some(Ok(self.tabs.len() - 1));
+                    }
+                }
+                OpenTab::Terminal { server, .. } => {
+                    let target = match server {
+                        None if crate::shell::LOCAL_AVAILABLE => TermTarget::Local,
+                        None => continue,
+                        Some(id) => match self.config.server(*id) {
+                            Some(p) => TermTarget::Ssh(Box::new(p.clone())),
+                            None => continue,
+                        },
+                    };
+                    self.open_terminal(target);
+                    if tab.is_active() {
+                        focus = Some(Err(self.consoles.len() - 1));
+                    }
+                }
+                OpenTab::Serial { profile, port, .. } => {
+                    match profile.filter(|id| self.config.serial_profile(*id).is_some()) {
+                        Some(id) => self.open_serial_profile(id),
+                        None if !port.is_empty() => self.open_serial_port(port),
+                        None => continue,
+                    }
+                    if tab.is_active() {
+                        focus = Some(Err(self.consoles.len() - 1));
+                    }
+                }
+            }
+        }
+        match focus {
+            Some(Ok(i)) => self.show_session(i),
+            Some(Err(i)) => self.show_console(i),
+            None => self.show_home(),
+        }
     }
 
     /// Nouvel onglet : cet ordinateur à gauche, le serveur à droite.
@@ -1204,6 +1321,7 @@ impl OxyApp {
         let show_hidden = self.config.settings.show_hidden;
         let keys_ok = self.keyboard_free && self.dialog.is_none() && self.tabs[idx].prompts.is_empty();
         let servers = &self.config.servers;
+        let local_bookmarks = &self.config.settings.local_bookmarks;
         let tab = &mut self.tabs[idx];
         let hidden = tab.hidden_side();
         if let Some(h) = hidden
@@ -1217,14 +1335,14 @@ impl OxyApp {
             Some(h) => {
                 let side = h.other();
                 rects[side.idx()] = ui.available_rect_before_wrap();
-                out[side.idx()] = pane_column(ui, tab, side, servers, show_hidden, keys_ok);
+                out[side.idx()] = pane_column(ui, tab, side, servers, local_bookmarks, show_hidden, keys_ok);
             }
             None => {
                 let id = Id::new(("pane-split", tab.id));
                 let [mut left, mut right] = split::split(ui, id, split::Axis::Horizontal, &mut tab.split, [220.0, 220.0]);
                 rects = [left.max_rect(), right.max_rect()];
-                out[0] = pane_column(&mut left, tab, Side::Left, servers, show_hidden, keys_ok);
-                out[1] = pane_column(&mut right, tab, Side::Right, servers, show_hidden, keys_ok);
+                out[0] = pane_column(&mut left, tab, Side::Left, servers, local_bookmarks, show_hidden, keys_ok);
+                out[1] = pane_column(&mut right, tab, Side::Right, servers, local_bookmarks, show_hidden, keys_ok);
             }
         }
 
@@ -1344,8 +1462,31 @@ impl OxyApp {
                     ctx.copy_text(p.display().to_string());
                     self.set_flash("Chemin copié dans le presse-papiers", false);
                 }
+                PaneAction::AddBookmark(p) => self.set_bookmark(idx, side, p, true),
+                PaneAction::RemoveBookmark(p) => self.set_bookmark(idx, side, p, false),
             }
         }
+    }
+
+    /// Ajoute ou retire un dossier favori de ce qu'affiche le volet (cet
+    /// ordinateur ou le serveur enregistré).
+    fn set_bookmark(&mut self, idx: usize, side: Side, path: PathBuf, add: bool) {
+        let dir = path.to_string_lossy().into_owned();
+        let server = self.tabs[idx].pane(side).remote.as_ref().map(|r| r.profile.id);
+        let list = match server {
+            None => &mut self.config.settings.local_bookmarks,
+            Some(id) => match self.config.servers.iter_mut().find(|p| p.id == id && id != 0) {
+                Some(p) => &mut p.bookmarks,
+                None => return,
+            },
+        };
+        list.retain(|b| *b != dir);
+        if add {
+            list.push(dir.clone());
+            list.sort_by(|a, b| fsentry::natural_cmp(a, b));
+        }
+        self.save_config();
+        self.set_flash(if add { format!("Ajouté aux favoris : {dir}") } else { format!("Retiré des favoris : {dir}") }, false);
     }
 
     // ------------------------------------------------------------------
@@ -1358,9 +1499,13 @@ impl OxyApp {
         match result {
             DialogResult::Keep => self.dialog = Some(dialog),
             DialogResult::Close => {}
-            DialogResult::SaveServer { profile, connect } => {
+            DialogResult::SaveServer { mut profile, connect } => {
                 match self.config.servers.iter_mut().find(|s| s.id == profile.id) {
-                    Some(s) => *s = profile.clone(),
+                    Some(s) => {
+                        // Le formulaire ne modifie pas les favoris : ceux en vigueur restent.
+                        profile.bookmarks = s.bookmarks.clone();
+                        *s = profile.clone();
+                    }
                     None => self.config.servers.push(profile.clone()),
                 }
                 self.selected_server = Some(profile.id);
@@ -1369,10 +1514,14 @@ impl OxyApp {
                     self.open_session(profile);
                 }
             }
-            DialogResult::SavePreferences { editor, timeout, check_updates } => {
+            DialogResult::SavePreferences { editor, timeout, check_updates, font_size, theme, restore_tabs } => {
+                self.config.settings.restore_tabs = restore_tabs;
                 self.config.settings.editor = editor;
                 self.config.settings.connect_timeout_secs = timeout;
                 self.config.settings.check_updates = check_updates;
+                self.config.settings.terminal_font_size = font_size;
+                self.config.settings.terminal_theme = theme;
+                TermPrefs { font_size, theme }.set(ctx);
                 self.save_config();
                 self.set_flash("Préférences enregistrées", false);
             }
@@ -1562,7 +1711,16 @@ impl OxyApp {
     /// Fenêtre des mises à jour ; « Redémarrer » ferme le programme, qui
     /// lance la nouvelle version en quittant (voir `on_exit`).
     fn update_window(&mut self, ctx: &egui::Context) {
-        let Some(relaunch) = self.updater.window(ctx) else { return };
+        let relaunch = match self.updater.window(ctx) {
+            None => return,
+            Some(update::UpdateAction::Skip(version)) => {
+                self.set_flash(format!("Oxyterm {version} ne sera plus signalé"), false);
+                self.config.settings.skipped_version = version;
+                self.save_config();
+                return;
+            }
+            Some(update::UpdateAction::Restart(r)) => r,
+        };
         let active: usize = self.tabs.iter().map(|t| t.transfers.active_count()).sum();
         if active > 0 {
             self.set_flash(format!("{active} transfert(s) en cours : attendez leur fin ou annulez-les avant de redémarrer."), true);
@@ -1619,9 +1777,15 @@ impl eframe::App for OxyApp {
             flashes.extend(c.poll());
         }
         flashes.extend(self.secret_results.1.try_iter());
+        // Zoom des terminaux au clavier : enregistré.
+        let prefs = TermPrefs::get(ctx);
+        if prefs.font_size != self.config.settings.terminal_font_size {
+            self.config.settings.terminal_font_size = prefs.font_size;
+            self.save_config();
+        }
         // Pas de vérification automatique pendant une capture d'écran de débogage.
         let auto_update = self.config.settings.check_updates && self.debug.screenshot.is_none();
-        flashes.extend(self.updater.poll(auto_update));
+        flashes.extend(self.updater.poll(auto_update, &self.config.settings.skipped_version));
         for (msg, err) in flashes {
             self.set_flash(msg, err);
         }
@@ -1755,6 +1919,10 @@ impl eframe::App for OxyApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.config.open_tabs = if self.config.settings.restore_tabs { self.snapshot_tabs() } else { Vec::new() };
+        if let Err(e) = self.config.save(&self.config_path) {
+            eprintln!("oxyterm : enregistrement des onglets ouverts impossible : {e:#}");
+        }
         if let Some(r) = self.relaunch.take()
             && let Err(e) = r.spawn()
         {
@@ -1822,6 +1990,7 @@ fn pane_column(
     tab: &mut SessionTab,
     side: Side,
     servers: &[ServerProfile],
+    local_bookmarks: &[String],
     show_hidden: bool,
     keys_ok: bool,
 ) -> PaneOutput {
@@ -1834,7 +2003,11 @@ fn pane_column(
     let tab_id = tab.id;
     let slot = tab.pane_mut(side);
     let enabled = slot.is_ready();
-    let opts = PaneOpts { tab: tab_id, enabled, can_transfer, verb, transfer_tip: &tip, show_hidden, active };
+    let bookmarks = match &slot.remote {
+        None => Some(local_bookmarks),
+        Some(r) => servers.iter().find(|p| p.id == r.profile.id && p.id != 0).map(|p| p.bookmarks.as_slice()),
+    };
+    let opts = PaneOpts { tab: tab_id, enabled, can_transfer, verb, transfer_tip: &tip, show_hidden, active, bookmarks };
     let mut out = PaneOutput::default();
     let (location, reconnect) = (&mut out.location, &mut out.reconnect);
     let remote = slot.remote.as_ref();

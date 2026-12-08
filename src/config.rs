@@ -95,6 +95,9 @@ pub struct ServerProfile {
     /// Dossier local à l'ouverture (vide = dossier personnel).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub local_dir: String,
+    /// Dossiers favoris sur ce serveur.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<String>,
 }
 
 impl ServerProfile {
@@ -110,6 +113,7 @@ impl ServerProfile {
             key_path: None,
             remote_dir: String::new(),
             local_dir: String::new(),
+            bookmarks: Vec::new(),
         }
     }
 
@@ -215,7 +219,47 @@ pub struct Settings {
     pub terminal_position: TermPosition,
     /// Recherche d'une nouvelle version sur GitHub au lancement.
     pub check_updates: bool,
+    /// Version que l'utilisateur a choisi d'ignorer (plus signalée d'elle-même).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub skipped_version: String,
+    /// Taille de la police des terminaux (points).
+    pub terminal_font_size: f32,
+    /// Couleurs des terminaux.
+    pub terminal_theme: TermTheme,
+    /// Rouvrir au lancement les onglets ouverts à la fermeture.
+    pub restore_tabs: bool,
+    /// Dossiers favoris sur cet ordinateur.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_bookmarks: Vec<String>,
 }
+
+/// Jeu de couleurs des terminaux.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TermTheme {
+    #[default]
+    Dark,
+    Light,
+    Solarized,
+    Gruvbox,
+}
+
+impl TermTheme {
+    pub const ALL: [TermTheme; 4] = [TermTheme::Dark, TermTheme::Light, TermTheme::Solarized, TermTheme::Gruvbox];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TermTheme::Dark => "Sombre",
+            TermTheme::Light => "Clair",
+            TermTheme::Solarized => "Solarized (sombre)",
+            TermTheme::Gruvbox => "Gruvbox (sombre)",
+        }
+    }
+}
+
+/// Taille de police par défaut des terminaux, et bornes du zoom.
+pub const TERMINAL_FONT_SIZE: f32 = 13.0;
+pub const TERMINAL_FONT_RANGE: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 
 /// Place du terminal à côté des volets de fichiers.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -237,6 +281,11 @@ impl Default for Settings {
             serial: crate::serial::SerialSettings::default(),
             terminal_position: TermPosition::default(),
             check_updates: true,
+            skipped_version: String::new(),
+            terminal_font_size: TERMINAL_FONT_SIZE,
+            terminal_theme: TermTheme::default(),
+            restore_tabs: true,
+            local_bookmarks: Vec::new(),
         }
     }
 }
@@ -307,6 +356,59 @@ pub struct Config {
     pub serial_profiles: Vec<SerialProfile>,
     #[serde(default, rename = "recent")]
     pub recent: Vec<Recent>,
+    /// Onglets ouverts à la dernière fermeture (rouverts au lancement).
+    #[serde(default, rename = "open_tab", skip_serializing_if = "Vec::is_empty")]
+    pub open_tabs: Vec<OpenTab>,
+}
+
+/// Onglet ouvert à la fermeture du programme, rouvert au lancement suivant.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum OpenTab {
+    /// Fichiers : serveur de chaque volet (absent : cet ordinateur), dossiers
+    /// affichés, terminal à côté.
+    Files {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        right: Option<u64>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        left_dir: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        right_dir: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        terminal: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        active: bool,
+    },
+    /// Terminal sur un serveur (absent : terminal local).
+    Terminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        active: bool,
+    },
+    /// Port série : configuration enregistrée, sinon le port seul.
+    Serial {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<u64>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        port: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        active: bool,
+    },
+}
+
+impl OpenTab {
+    pub fn is_active(&self) -> bool {
+        match self {
+            OpenTab::Files { active, .. } | OpenTab::Terminal { active, .. } | OpenTab::Serial { active, .. } => *active,
+        }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Config {
@@ -549,6 +651,33 @@ mod tests {
         // Une ancienne configuration (sans ces sections) se charge toujours.
         let old: Config = toml::from_str("[settings]\nshow_hidden = true\n").unwrap();
         assert!(old.serial_profiles.is_empty() && old.recent.is_empty());
+    }
+
+    #[test]
+    fn open_tabs_roundtrip() {
+        let c = Config {
+            open_tabs: vec![
+            OpenTab::Files {
+                left: None,
+                right: Some(3),
+                left_dir: "/home/moi".into(),
+                right_dir: "/var/www".into(),
+                terminal: true,
+                active: true,
+            },
+            OpenTab::Terminal { server: None, active: false },
+            OpenTab::Serial { profile: Some(2), port: "/dev/ttyUSB0".into(), active: false },
+            ],
+            ..Config::default()
+        };
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("[[open_tab]]") && text.contains("kind = \"files\""), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.open_tabs, c.open_tabs);
+        assert!(back.open_tabs[0].is_active());
+        // Ancien fichier sans la liste : aucun onglet, réglage par défaut.
+        let old: Config = toml::from_str("[settings]\nshow_hidden = true\n").unwrap();
+        assert!(old.open_tabs.is_empty() && old.settings.restore_tabs);
     }
 
     #[test]
