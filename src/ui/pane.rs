@@ -163,6 +163,24 @@ impl PaneState {
     }
 }
 
+/// Colonnes affichées selon la largeur du volet (le nom l'est toujours).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Columns {
+    size: bool,
+    modified: bool,
+    mode: bool,
+}
+
+impl Columns {
+    fn for_width(width: f32) -> Self {
+        Self { size: width >= 250.0, modified: width >= 390.0, mode: width >= 490.0 }
+    }
+
+    fn count(self) -> usize {
+        1 + usize::from(self.size) + usize::from(self.modified) + usize::from(self.mode)
+    }
+}
+
 fn icon_for(e: &FileEntry) -> &'static str {
     if e.is_dir {
         if e.is_link { "🔗" } else { "📁" }
@@ -278,18 +296,29 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
     let mut drop_dir: Option<PathBuf> = None;
     let mut ctx_action: Option<PaneAction> = None;
 
+    // Volet étroit : les colonnes secondaires sont retirées plutôt que de
+    // forcer une largeur minimale.
+    let cols = Columns::for_width(ui.available_width());
     ui.allocate_ui(egui::vec2(ui.available_width(), table_h), |ui| {
         ui.add_enabled_ui(enabled, |ui| {
             let mut table = TableBuilder::new(ui)
-                .id_salt(("pane", opts.tab, pane.side == Side::Left))
+                // Largeurs mémorisées par nombre de colonnes.
+                .id_salt(("pane", opts.tab, pane.side == Side::Left, cols.count()))
                 .striped(true)
                 .resizable(true)
                 .sense(Sense::click_and_drag())
                 .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::remainder().at_least(140.0).clip(true))
-                .column(Column::initial(80.0).at_least(50.0))
-                .column(Column::initial(125.0).at_least(60.0))
-                .column(Column::initial(90.0).at_least(60.0))
+                .column(Column::remainder().at_least(110.0).clip(true));
+            if cols.size {
+                table = table.column(Column::initial(80.0).at_least(50.0).clip(true));
+            }
+            if cols.modified {
+                table = table.column(Column::initial(125.0).at_least(60.0).clip(true));
+            }
+            if cols.mode {
+                table = table.column(Column::initial(90.0).at_least(60.0).clip(true));
+            }
+            let mut table = table
                 .min_scrolled_height(0.0)
                 .max_scroll_height(table_h)
                 .auto_shrink([false, false]);
@@ -314,9 +343,15 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
             table
                 .header(row_h + 2.0, |mut h| {
                     h.col(|ui| header(ui, "Nom", SortKey::Name, pane, &mut sort_clicked));
-                    h.col(|ui| header(ui, "Taille", SortKey::Size, pane, &mut sort_clicked));
-                    h.col(|ui| header(ui, "Modifié", SortKey::Modified, pane, &mut sort_clicked));
-                    h.col(|ui| header(ui, "Droits", SortKey::Mode, pane, &mut sort_clicked));
+                    if cols.size {
+                        h.col(|ui| header(ui, "Taille", SortKey::Size, pane, &mut sort_clicked));
+                    }
+                    if cols.modified {
+                        h.col(|ui| header(ui, "Modifié", SortKey::Modified, pane, &mut sort_clicked));
+                    }
+                    if cols.mode {
+                        h.col(|ui| header(ui, "Droits", SortKey::Mode, pane, &mut sort_clicked));
+                    }
                 })
                 .body(|body| {
                     body.rows(row_h, n_rows, |mut row| {
@@ -325,9 +360,9 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
                             row.col(|ui| {
                                 ui.label("⬆ ..");
                             });
-                            row.col(|_| {});
-                            row.col(|_| {});
-                            row.col(|_| {});
+                            for _ in 1..cols.count() {
+                                row.col(|_| {});
+                            }
                             let resp = row.response();
                             if resp.double_clicked() {
                                 go_up = true;
@@ -358,17 +393,23 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
                             }
                             ui.add(egui::Label::new(text).truncate());
                         });
-                        row.col(|ui| {
-                            if !e.is_dir {
-                                ui.label(fsentry::format_size(e.size));
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(fsentry::format_time(e.mtime));
-                        });
-                        row.col(|ui| {
-                            ui.monospace(fsentry::format_mode(e.mode, e.is_dir, e.is_link));
-                        });
+                        if cols.size {
+                            row.col(|ui| {
+                                if !e.is_dir {
+                                    ui.label(fsentry::format_size(e.size));
+                                }
+                            });
+                        }
+                        if cols.modified {
+                            row.col(|ui| {
+                                ui.label(fsentry::format_time(e.mtime));
+                            });
+                        }
+                        if cols.mode {
+                            row.col(|ui| {
+                                ui.monospace(fsentry::format_mode(e.mode, e.is_dir, e.is_link));
+                            });
+                        }
                         let resp = row.response();
                         if resp.double_clicked() {
                             open = Some(vi);

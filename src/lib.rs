@@ -5,6 +5,7 @@ pub mod edit;
 pub mod fsentry;
 pub mod knownhosts;
 pub mod prompt;
+pub mod secrets;
 pub mod serial;
 pub mod session;
 pub mod shell;

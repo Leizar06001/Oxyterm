@@ -8,14 +8,14 @@ use std::path::PathBuf;
 use chrono::Local;
 use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit, Ui};
 
-use crate::config::home_dir;
+use crate::config::{SerialProfile, home_dir};
 use crate::serial::{self, BAUD_RATES, FlowOpt, LineEnding, ParityOpt, PortInfo, SerialCmd, SerialEvent, SerialHandle, SerialSettings};
 use crate::session::Notify;
 
 use super::status_dot;
 use super::terminal::{KeyOpts, Terminal};
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SerialState {
     Closed,
     Opening,
@@ -38,6 +38,10 @@ pub struct SerialTab {
     rx: u64,
     tx: u64,
     notify: Notify,
+    /// Configuration enregistrée dont vient l'onglet : (identifiant, nom).
+    pub profile: Option<(u64, String)>,
+    /// Horodatage : la prochaine donnée reçue commence une ligne.
+    line_start: bool,
 }
 
 /// Ce que l'application doit faire après l'affichage de l'onglet.
@@ -46,17 +50,50 @@ pub struct SerialOutput {
     pub flash: Option<(String, bool)>,
     /// Connexion lancée avec ces réglages (à mémoriser).
     pub connected: Option<SerialSettings>,
+    /// « 💾 » : enregistrer les réglages (dans la configuration de l'onglet
+    /// ou dans une nouvelle).
+    pub save: bool,
 }
 
 impl SerialTab {
+    /// Nouvel onglet avec les derniers réglages : si leur port a disparu, le
+    /// premier port détecté le remplace.
     pub fn new(id: u64, mut settings: SerialSettings, notify: Notify) -> Self {
         let ports = serial::list_ports();
-        // Le port mémorisé est gardé tant qu'il existe (il peut ne pas être
-        // listé : pseudo-terminal, chemin saisi à la main).
-        let missing = settings.port.trim().is_empty() || !std::path::Path::new(settings.port.trim()).exists();
-        if missing && let Some(first) = ports.first() {
+        if !serial::port_present(&settings.port, &ports)
+            && let Some(first) = ports.first()
+        {
             settings.port = first.path.clone();
         }
+        Self::with_ports(id, settings, ports, notify)
+    }
+
+    /// Onglet d'une configuration enregistrée : son port est gardé même absent
+    /// (jamais remplacé par un autre appareil).
+    pub fn from_profile(id: u64, profile: &SerialProfile, notify: Notify) -> Self {
+        let mut tab = Self::with_ports(id, profile.settings.clone(), serial::list_ports(), notify);
+        tab.profile = Some((profile.id, profile.name.clone()));
+        tab
+    }
+
+    /// Le port choisi est-il branché ?
+    pub fn port_present(&self) -> bool {
+        serial::port_present(&self.settings.port, &self.ports)
+    }
+
+    /// Se connecte si le port est présent ; sinon l'explique dans le terminal
+    /// et renvoie le message d'erreur.
+    pub fn connect_if_present(&mut self) -> Result<(), String> {
+        if self.port_present() {
+            self.connect();
+            return Ok(());
+        }
+        let msg = format!("Port {} absent : branchez l'appareil puis cliquez sur « Connecter ».", self.settings.port.trim());
+        self.term.feed(format!("\x1b[33m[{msg}]\x1b[0m\r\n").as_bytes());
+        Err(msg)
+    }
+
+    fn with_ports(id: u64, settings: SerialSettings, ports: Vec<PortInfo>, notify: Notify) -> Self {
         Self {
             id,
             applied: settings.clone(),
@@ -71,6 +108,8 @@ impl SerialTab {
             rx: 0,
             tx: 0,
             notify,
+            profile: None,
+            line_start: true,
         }
     }
 
@@ -80,7 +119,10 @@ impl SerialTab {
     }
 
     pub fn title(&self) -> String {
-        format!("🔌 {}", self.port_name())
+        match &self.profile {
+            Some((_, name)) => format!("🔌 {name}"),
+            None => format!("🔌 {}", self.port_name()),
+        }
     }
 
     pub fn tooltip(&self) -> String {
@@ -90,7 +132,11 @@ impl SerialTab {
             SerialState::Open => "ouvert".to_string(),
             SerialState::Failed(e) => format!("erreur : {e}"),
         };
-        format!("{} — {} — {state}", self.settings.port, self.settings.format())
+        let what = match &self.profile {
+            Some((_, name)) => format!("{name} : {}", self.settings.port),
+            None => self.settings.port.clone(),
+        };
+        format!("{what} — {} — {state}", self.settings.format())
     }
 
     pub fn status_color(&self) -> Color32 {
@@ -144,7 +190,12 @@ impl SerialTab {
                 }
                 SerialEvent::Data(d) => {
                     self.rx += d.len() as u64;
-                    self.term.feed(&d);
+                    if self.settings.timestamps {
+                        let now = Local::now().format("%H:%M:%S%.3f").to_string();
+                        self.term.feed(&stamp(&d, &mut self.line_start, &now));
+                    } else {
+                        self.term.feed(&d);
+                    }
                     replies.extend(self.term.take_replies());
                     if let Some((path, w)) = &mut self.log
                         && let Err(e) = w.write_all(&d)
@@ -243,29 +294,7 @@ impl SerialTab {
             );
             let s = &mut self.settings;
             ui.menu_button(format!("⚙ {}", s.format().split_once(' ').map(|x| x.1).unwrap_or("")), |ui| {
-                ui.label(RichText::new("Bits de données").strong());
-                ui.horizontal(|ui| {
-                    for b in [8u8, 7, 6, 5] {
-                        ui.radio_value(&mut s.data_bits, b, b.to_string());
-                    }
-                });
-                ui.label(RichText::new("Parité").strong());
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.parity, ParityOpt::None, "Aucune");
-                    ui.radio_value(&mut s.parity, ParityOpt::Even, "Paire");
-                    ui.radio_value(&mut s.parity, ParityOpt::Odd, "Impaire");
-                });
-                ui.label(RichText::new("Bits de stop").strong());
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.stop_bits, 1, "1");
-                    ui.radio_value(&mut s.stop_bits, 2, "2");
-                });
-                ui.label(RichText::new("Contrôle de flux").strong());
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.flow, FlowOpt::None, "Aucun");
-                    ui.radio_value(&mut s.flow, FlowOpt::Hardware, "RTS/CTS");
-                    ui.radio_value(&mut s.flow, FlowOpt::Software, "XON/XOFF");
-                });
+                format_ui(ui, s);
             })
             .response
             .on_hover_text("Format de la liaison");
@@ -277,6 +306,13 @@ impl SerialTab {
             } else if ui.add_enabled(!self.settings.port.trim().is_empty(), egui::Button::new("🔌 Connecter")).clicked() {
                 self.connect();
                 out.connected = Some(self.settings.clone());
+            }
+            let tip = match &self.profile {
+                Some((_, name)) => format!("Enregistrer ces réglages dans la configuration « {name} »"),
+                None => "Enregistrer ces réglages comme configuration (liste « Série » à gauche)".into(),
+            };
+            if ui.button("💾").on_hover_text(tip).clicked() {
+                out.save = true;
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -330,11 +366,18 @@ impl SerialTab {
             );
             ui.checkbox(&mut self.settings.local_echo, "Écho local")
                 .on_hover_text("Affiche ce que vous tapez, pour les appareils qui ne le renvoient pas");
+            if ui
+                .checkbox(&mut self.settings.timestamps, "Horodatage")
+                .on_hover_text("Affiche l'heure de réception au début de chaque ligne (le fichier enregistré n'est pas modifié)")
+                .changed()
+            {
+                self.line_start = true;
+            }
             ui.separator();
-            let log_label = if self.log.is_some() { "⏹ Arrêter l'enregistrement" } else { "⏺ Enregistrer" };
+            let log_label = if self.log.is_some() { "⏹ Arrêter le journal" } else { "⏺ Journal" };
             let tip = match &self.log {
-                Some((p, _)) => format!("En cours : {}", p.display()),
-                None => "Enregistre les données reçues dans ~/oxyterm-logs".into(),
+                Some((p, _)) => format!("Données reçues écrites dans {}", p.display()),
+                None => "Écrit les données reçues dans un fichier de ~/oxyterm-logs".into(),
             };
             if ui.button(log_label).on_hover_text(tip).clicked() {
                 out.flash = Some(self.toggle_log());
@@ -373,6 +416,86 @@ impl SerialTab {
             self.send(&typed);
         }
         out
+    }
+}
+
+/// Réglages du format de la liaison (bits, parité, stop, contrôle de flux).
+pub fn format_ui(ui: &mut Ui, s: &mut SerialSettings) {
+    ui.label(RichText::new("Bits de données").strong());
+    ui.horizontal(|ui| {
+        for b in [8u8, 7, 6, 5] {
+            ui.radio_value(&mut s.data_bits, b, b.to_string());
+        }
+    });
+    ui.label(RichText::new("Parité").strong());
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut s.parity, ParityOpt::None, "Aucune");
+        ui.radio_value(&mut s.parity, ParityOpt::Even, "Paire");
+        ui.radio_value(&mut s.parity, ParityOpt::Odd, "Impaire");
+    });
+    ui.label(RichText::new("Bits de stop").strong());
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut s.stop_bits, 1, "1");
+        ui.radio_value(&mut s.stop_bits, 2, "2");
+    });
+    ui.label(RichText::new("Contrôle de flux").strong());
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut s.flow, FlowOpt::None, "Aucun");
+        ui.radio_value(&mut s.flow, FlowOpt::Hardware, "RTS/CTS");
+        ui.radio_value(&mut s.flow, FlowOpt::Software, "XON/XOFF");
+    });
+}
+
+/// Ajoute l'heure `now` (en atténué) au début de chaque ligne de `data`.
+/// `line_start` dit si `data` commence une ligne ; il est mis à jour pour la suite.
+fn stamp(data: &[u8], line_start: &mut bool, now: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 24);
+    for &b in data {
+        if *line_start && b != b'\n' && b != b'\r' {
+            out.extend_from_slice(format!("\x1b[2m[{now}]\x1b[22m ").as_bytes());
+            *line_start = false;
+        }
+        out.push(b);
+        if b == b'\n' {
+            *line_start = true;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    /// Une configuration dont l'appareil est débranché garde son port : elle
+    /// n'ouvre jamais un autre appareil à sa place.
+    #[test]
+    fn absent_profile_port_is_kept_and_not_opened() {
+        let port = "/dev/oxyterm-absent-port".to_string();
+        let profile = SerialProfile {
+            id: 4,
+            name: "Carte".into(),
+            group: String::new(),
+            settings: SerialSettings { port: port.clone(), ..SerialSettings::default() },
+        };
+        let mut tab = SerialTab::from_profile(1, &profile, std::sync::Arc::new(|| {}));
+        assert_eq!(tab.settings.port, port);
+        assert_eq!(tab.title(), "🔌 Carte");
+        assert!(tab.connect_if_present().is_err());
+        assert_eq!(tab.state, SerialState::Closed);
+        assert!(tab.handle.is_none());
+    }
+
+    #[test]
+    fn each_line_gets_the_time() {
+        let mut start = true;
+        let out = stamp(b"ok\r\nboot", &mut start, "T");
+        assert_eq!(out, b"\x1b[2m[T]\x1b[22m ok\r\n\x1b[2m[T]\x1b[22m boot");
+        assert!(!start);
+        // Suite de la même ligne : pas de nouvelle heure ; ligne vide : rien.
+        let out = stamp(b" fini\n\n", &mut start, "U");
+        assert_eq!(out, b" fini\n\n");
+        assert!(start);
     }
 }
 

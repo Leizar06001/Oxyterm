@@ -81,6 +81,8 @@ pub struct SerialSettings {
     pub enter: LineEnding,
     /// Afficher ce qui est tapé (pour les appareils qui ne le renvoient pas).
     pub local_echo: bool,
+    /// Afficher l'heure de réception au début de chaque ligne.
+    pub timestamps: bool,
 }
 
 impl Default for SerialSettings {
@@ -94,6 +96,7 @@ impl Default for SerialSettings {
             flow: FlowOpt::None,
             enter: LineEnding::Cr,
             local_echo: false,
+            timestamps: false,
         }
     }
 }
@@ -147,6 +150,13 @@ pub fn list_ports() -> Vec<PortInfo> {
     ports.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| natural_key(&a.1.path).cmp(&natural_key(&b.1.path))));
     ports.dedup_by(|a, b| a.1.path == b.1.path);
     ports.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Le port est-il présent ? Listé, ou chemin existant (pseudo-terminal,
+/// lien créé par udev…).
+pub fn port_present(port: &str, ports: &[PortInfo]) -> bool {
+    let port = port.trim();
+    !port.is_empty() && (ports.iter().any(|p| p.path == port) || Path::new(port).exists())
 }
 
 /// `ttyS*` dont le type d'UART est inconnu (0) : pas de matériel.

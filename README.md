@@ -7,9 +7,17 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
 
 ## Fonctionnalités
 
+- **Accueil** : une carte par type de session (fichiers SFTP, fichiers + terminal, terminal SSH,
+  terminal local, port série, tunnels), les sessions récentes, la connexion rapide et la
+  configuration. Le bouton « ➕ » de la barre d'onglets propose les mêmes choix partout.
+- **Liste de gauche à onglets** : « SSH » (serveurs), « Série » (configurations enregistrées et
+  ports détectés, avec une pastille verte quand l'appareil est branché) et « Tunnels » (état,
+  démarrage et arrêt d'un clic). Chacun a sa recherche et son menu contextuel.
 - **Gestionnaire de serveurs** : ajout, modification, duplication, suppression, groupes, recherche.
   Import en lecture seule des hôtes de `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`).
-- **Connexion rapide** : `utilisateur@hôte:port` dans la barre du haut.
+- **Connexion rapide** : `utilisateur@hôte:port` dans la barre du haut ou sur l'accueil.
+- **Onglets** : clic du milieu pour fermer, clic droit pour reconnecter, dupliquer ou fermer les
+  autres ; Ctrl+Tab et Ctrl+Maj+Tab pour passer de l'un à l'autre.
 - **Authentification** : agent SSH (toutes les clés chargées sont essayées), clé privée (phrase de
   passe demandée si nécessaire), mot de passe, keyboard-interactive (OTP / 2FA). Le mode
   « Automatique » essaie dans l'ordre : clé du profil, agent, `~/.ssh/id_*`, mot de passe.
@@ -20,8 +28,20 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
 - **Deux volets côte à côte**, chacun affichant cet ordinateur ou n'importe quel serveur
   (liste en haut du volet, ou clic droit sur un serveur → « Afficher dans le volet gauche / droit ») :
   - barre de chemin éditable, dossier parent, dossier personnel, actualisation ;
-  - colonnes triables (nom, taille, date, droits) ;
-  - sélection multiple (Ctrl / Maj), filtre, affichage ou non des fichiers cachés.
+  - colonnes triables (nom, taille, date, droits) ; dans un volet étroit, les colonnes
+    secondaires s'effacent au lieu d'élargir le volet ;
+  - la poignée entre les volets se glisse (les proportions sont gardées quand la fenêtre change) ;
+    un double-clic redonne des parts égales ;
+  - sélection multiple (Ctrl / Maj), filtre, affichage ou non des fichiers cachés ;
+  - « ↔ Inverser » échange la gauche et la droite (connexions, dossiers, sélections et largeurs
+    sont gardés) ;
+  - « 🖥 Terminal » ouvre un terminal à côté des fichiers (à droite, ou en bas : bouton ⬇ / ➡),
+    sur le serveur du volet actif et sans redemander le mot de passe ; les deux volets reprennent
+    alors des largeurs égales. Le bouton 📂 y fait un `cd` vers le dossier affiché ; la liste en
+    tête du terminal change de serveur. « 💻 Volet local » masque les fichiers de cet ordinateur
+    pour ne garder que le serveur et son terminal ;
+  - « Fichiers + terminal » (accueil, ➕ ou clic droit sur un serveur) ouvre les deux d'un coup :
+    le terminal démarre une fois les fichiers connectés, avec la même authentification.
 - **Opérations** : créer un dossier, renommer, supprimer (récursivement, après confirmation),
   modifier les permissions, copier le chemin. Côté local : ouvrir avec l'application par défaut.
 - **Transferts** (protocole SFTP) :
@@ -36,14 +56,21 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   - téléchargement dans un fichier `.part` renommé à la fin ;
   - si le fichier existe : demander, écraser, ignorer, ou écraser s'il est différent.
 - Les transferts passent par **une connexion SSH dédiée** : la navigation reste fluide pendant
-  un gros transfert. Les mots de passe ne sont gardés qu'en mémoire, le temps de la session.
+  un gros transfert.
+- **Mots de passe mémorisés** : la case « Mémoriser dans le trousseau du système » de la fenêtre
+  de mot de passe (ou de phrase de passe d'une clé) l'enregistre dans le trousseau du système :
+  GNOME Keyring ou KWallet (Secret Service) sous Linux, Trousseau sous macOS, Gestionnaire
+  d'identification sous Windows. Il n'est alors plus demandé. Jamais dans le fichier de
+  configuration. Un mot de passe mémorisé refusé par le serveur est retiré du trousseau ; clic
+  droit sur un serveur → « Oublier le mot de passe mémorisé » le retire aussi. Sans la case, le
+  mot de passe n'est gardé qu'en mémoire, le temps de la session.
 - **Édition d'un fichier distant avec un éditeur local** (clic droit → « Modifier avec l'éditeur
   local ») : le fichier est téléchargé dans `~/.cache/oxyterm/edit`, ouvert dans l'éditeur, et
   renvoyé à chaque enregistrement. Si le fichier a changé sur le serveur entre-temps, Oxyterm
   demande avant d'écraser. L'éditeur se règle dans Fichier → Préférences (vide : application
   par défaut du bureau).
-- **Terminal SSH** (clic droit sur un serveur → « Ouvrir un terminal », ou bouton 🖥 sous la
-  liste) et **terminal local** (Outils → Terminal local, avec votre shell) :
+- **Terminal SSH** (accueil, ➕, clic droit sur un serveur ou bouton 🖥 sous la liste) et
+  **terminal local** (accueil, ➕ ou Outils → Terminal local, avec votre shell) :
   - émulation xterm complète (`alacritty_terminal`) : 256 couleurs et couleurs 24 bits, écran
     alternatif (`vim`, `htop`, `less`), collage encadré, titre de fenêtre, historique de 10 000
     lignes, molette transmise aux programmes plein écran ;
@@ -52,21 +79,27 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
     mot de passe ; « Fichiers » ouvre le même serveur dans un onglet SFTP ;
   - si l'affichage ne suit pas (un `cat` énorme), le serveur est freiné au lieu de remplir la
     mémoire.
-- **Tunnels SSH** (onglet « Tunnels ») :
+- **Tunnels SSH** (onglet « Tunnels » de la liste de gauche ; « 📜 Détails et journal » ouvre la
+  page complète) :
   - local (`-L`) : un port de cette machine mène à un service vu depuis le serveur ;
   - distant (`-R`) : un port ouvert sur le serveur mène à un service de cette machine ;
   - dynamique (`-D`) : proxy SOCKS 4a / 5 local dont les connexions sortent par le serveur ;
   - démarrage automatique au lancement, connexions ouvertes et volume échangé, journal ;
   - une connexion SSH par tunnel ; un tunnel inactif répond aux sondes du serveur
     (`ClientAliveInterval`) et reste ouvert.
-- **Terminal série** (Outils → Terminal série) pour la console d'une carte (Arduino, ESP32,
-  routeur, U-Boot, Zephyr…) :
+- **Terminal série** (onglet « Série » de la liste de gauche, accueil ou ➕) pour la console d'une
+  carte (Arduino, ESP32, routeur, U-Boot, Zephyr…) :
+  - **configurations enregistrées** : nom, groupe, port, vitesse, format, touche Entrée, écho,
+    horodatage. Double-clic pour ouvrir et se connecter ; « 💾 » dans l'onglet enregistre les
+    réglages en cours. Une configuration garde son port : si l'appareil est débranché, rien
+    n'est ouvert à sa place ;
   - détection des ports USB avec le nom du produit, chemin libre (`/dev/ttyS0`, `/dev/rfcomm0`…) ;
   - vitesse et format (bits, parité, stop, contrôle de flux), modifiables port ouvert ;
   - lignes DTR et RTS, break, fin de ligne envoyée par Entrée (CR, LF, CR+LF), écho local ;
+  - horodatage : l'heure de réception (à la milliseconde) au début de chaque ligne ;
   - émulation VT100 / xterm complète (couleurs, curseur, `alacritty_terminal`), historique de
     10 000 lignes, sélection à la souris, copie ;
-  - enregistrement des données reçues dans `~/oxyterm-logs`.
+  - « ⏺ Journal » : enregistrement des données reçues (brutes) dans `~/oxyterm-logs`.
 
   Il faut appartenir au groupe `dialout` (`sudo usermod -aG dialout $USER`, puis rouvrir la
   session). À l'ouverture du port, Linux active DTR : beaucoup de cartes Arduino et ESP32
@@ -112,7 +145,7 @@ utilisent les bibliothèques du système : la version Linux demande une distribu
 
 | Action | Comment |
 |---|---|
-| Ouvrir une session | double-clic sur un serveur, ou « Connexion rapide » |
+| Ouvrir une session | accueil ou bouton ➕ ; double-clic sur un serveur (fichiers) ou une configuration série ; « Connexion rapide » |
 | Transférer | glisser d'un volet à l'autre, double-clic sur un fichier, boutons Envoyer / Télécharger / Copier |
 | Deux serveurs côte à côte | choisir un serveur dans la liste en haut du volet « Local » |
 | Menu contextuel | clic droit sur un fichier ou dossier |
@@ -123,10 +156,17 @@ utilisent les bibliothèques du système : la version Linux demande une distribu
 | Tout sélectionner | Ctrl+A |
 | Ouvrir / transférer la sélection | Entrée |
 | Modifier un fichier distant | clic droit → « Modifier avec l'éditeur local » ; suivi dans l'onglet « Éditions » en bas |
-| Créer un tunnel | onglet « Tunnels » → « Nouveau tunnel », ou clic droit sur un serveur |
-| Terminal SSH | clic droit sur un serveur → « Ouvrir un terminal », ou bouton 🖥 sous la liste |
-| Terminal local | Outils → Terminal local |
-| Terminal série | Outils → Terminal série |
+| Inverser les volets | bouton « ↔ Inverser » au-dessus des volets, ou menu Session |
+| Terminal à côté des fichiers | bouton « 🖥 Terminal » au-dessus des volets, ou menu Session |
+| Masquer le volet local | bouton « 💻 Volet local » (terminal affiché, un volet local et un serveur) |
+| Largeur des volets | glisser la poignée ; double-clic : parts égales |
+| Changer d'onglet | Ctrl+Tab, Ctrl+Maj+Tab ; clic du milieu ferme un onglet |
+| Ne plus taper le mot de passe | cocher « Mémoriser dans le trousseau du système » à la prochaine connexion |
+| Créer un tunnel | onglet « Tunnels » à gauche → ➕, ou clic droit sur un serveur |
+| Terminal SSH | accueil, ➕, ou clic droit sur un serveur → « Terminal SSH » |
+| Terminal local | accueil, ➕, ou Outils → Terminal local |
+| Terminal série | onglet « Série » à gauche : double-clic sur une configuration ou un port détecté |
+| Enregistrer une configuration série | « 💾 » dans l'onglet série, ou ➕ dans l'onglet « Série » à gauche |
 
 Dans un terminal : Ctrl+C copie la sélection s'il y en a une (sinon envoie ^C), Ctrl+Maj+C
 copie, Ctrl+Maj+V, Maj+Inser ou clic droit → « Coller » collent, Maj+Page préc. / Page suiv. et la
@@ -140,7 +180,8 @@ déposés partent vers le volet serveur actif.
 
 ## Configuration
 
-`~/.config/oxyterm/config.toml` (droits 0600). Aucun secret n'y est enregistré.
+`~/.config/oxyterm/config.toml` (droits 0600). Aucun secret n'y est enregistré : les mots de
+passe mémorisés sont dans le trousseau du système.
 
 ```toml
 [settings]
@@ -148,6 +189,7 @@ show_hidden = false
 conflict_policy = "ask"        # ask | overwrite | skip | overwrite_if_different
 connect_timeout_secs = 15
 editor = "code -n"             # vide : application par défaut (xdg-open)
+terminal_position = "right"    # right | bottom : terminal à côté des fichiers
 # known_hosts = "/chemin/vers/known_hosts"   # défaut : ~/.ssh/known_hosts
 
 [[server]]
@@ -172,11 +214,29 @@ listen_port = 5433             # 0 : port libre choisi au démarrage
 dest_host = "localhost"        # vue du serveur (local), de cette machine (distant)
 dest_port = 5432
 autostart = true
+
+[[serial_profile]]
+id = 1
+name = "ESP32 atelier"
+group = "Cartes"               # facultatif
+
+[serial_profile.settings]
+port = "/dev/ttyUSB0"          # COM3 sous Windows
+baud = 115200
+data_bits = 8
+parity = "none"                # none | odd | even
+stop_bits = 1
+flow = "none"                  # none | software | hardware
+enter = "cr"                   # cr | lf | crlf
+local_echo = false
+timestamps = true
 ```
 
-Les derniers réglages de port série utilisés sont gardés dans `[settings.serial]`.
+Les derniers réglages de port série utilisés sont gardés dans `[settings.serial]`, les sessions
+récentes de l'accueil dans `[[recent]]`.
 
-La variable `OXYTERM_CONFIG` permet d'utiliser un autre fichier.
+La variable `OXYTERM_CONFIG` permet d'utiliser un autre fichier, et `OXYTERM_KEYRING=memory` un
+trousseau en mémoire (essais, démonstrations : rien n'est écrit dans le trousseau du système).
 
 ## Tests
 
@@ -206,9 +266,18 @@ machine : commandes, taille du terminal et changement de taille, 20 Mo de sortie
 code de sortie, perte de la connexion. Un test de l'interface vérifie que la saisie arrive au
 shell et qu'Entrée relance une session terminée. Votre propre shell n'est jamais lancé par les tests.
 
+`tests/keyring_integration.rs` vérifie qu'une phrase de passe n'est mémorisée que sur demande,
+qu'elle est ensuite réutilisée sans question, et qu'elle est retirée si elle est refusée. Les tests
+utilisent un trousseau en mémoire : celui du système n'est jamais touché.
+
 `tests/serial_integration.rs` ouvre un pseudo-terminal comme port série : réception et envoi
 d'octets bruts, changement de vitesse port ouvert, débranchement. Un test de l'interface vérifie
 que la saisie dans le terminal (texte, Entrée, flèches, Ctrl+C, collage) arrive à l'appareil.
+
+Les tests unitaires de l'interface vérifient aussi le partage des zones (glisser la poignée,
+double-clic, un contenu trop large n'agrandit pas un volet), le masquage du volet local, les
+configurations série (une configuration dont l'appareil est absent n'ouvre rien d'autre),
+l'horodatage, et que chaque symbole affiché existe dans les polices d'egui.
 
 ## Architecture
 
@@ -224,9 +293,11 @@ src/
 ├── shell.rs       terminaux : shell distant (canal SSH avec pty) ou local (pseudo-terminal)
 ├── serial.rs      ports série : détection, réglages, thread de lecture et d'écriture
 ├── prompt.rs      questions des threads réseau vers l'interface
+├── secrets.rs     mots de passe mémorisés dans le trousseau du système
 ├── sys.rs         ce qui dépend du système : poll / WSAPoll, réveil des threads, droits
 ├── fsentry.rs     entrées de fichiers, tri, formatage
-└── ui/            interface egui : onglets, volets, dialogues, terminal, tunnels
+└── ui/            interface egui : accueil, liste de gauche, onglets, volets, dialogues,
+                   terminal, tunnels, partage redimensionnable des zones
 ```
 
 L'interface ne fait jamais d'appel réseau. Elle envoie des commandes aux threads SSH par des
@@ -237,9 +308,9 @@ d'hôte ou un conflit.
 
 - Terminal : souris pour les programmes qui la demandent (`htop`, `mc`), recherche dans
   l'historique, transfert d'agent SSH
-- Mots de passe dans le trousseau du système (Secret Service)
 - Rebond (ProxyJump), transferts parallèles
-- Port série : profils enregistrés, affichage hexadécimal, envoi de fichiers (XMODEM / YMODEM)
+- Port série : affichage hexadécimal, envoi de fichiers (XMODEM / YMODEM), reconnexion
+  automatique quand l'appareil revient
 - Copie serveur → serveur « en direct » (scp lancé sur le serveur source, avec transfert d'agent),
   quand les deux serveurs peuvent se joindre
 

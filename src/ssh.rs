@@ -15,6 +15,7 @@ use crate::config::{AuthMethod, ServerProfile, home_dir};
 use crate::fsentry::FileEntry;
 use crate::knownhosts::{self, HostKeyStatus, KnownHosts};
 use crate::prompt::{HostKeyDecision, HostKeyInfo, PromptKind, PromptReply, Prompter};
+use crate::secrets::{self, SecretId};
 
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
@@ -357,7 +358,7 @@ fn authenticate(sess: &Session, user: &str, prof: &ServerProfile, cache: &AuthCa
             }
         }
         AuthMethod::Password => {
-            try_password(sess, user, &methods, &target, cache, prompter, &st, &mut notes)?;
+            try_password(sess, user, &methods, prof, cache, prompter, &st, &mut notes)?;
         }
         AuthMethod::Auto => {
             if has("publickey") {
@@ -380,7 +381,7 @@ fn authenticate(sess: &Session, user: &str, prof: &ServerProfile, cache: &AuthCa
                 }
             }
             if !sess.authenticated() {
-                try_password(sess, user, &methods, &target, cache, prompter, &st, &mut notes)?;
+                try_password(sess, user, &methods, prof, cache, prompter, &st, &mut notes)?;
             }
         }
     }
@@ -461,56 +462,158 @@ fn try_key(
 
     let attempt = |pass: Option<&str>| sess.userauth_pubkey_file(user, pubkey, key, pass);
 
-    // Premier essai : sans phrase de passe (ou avec celle déjà connue). Avec un
-    // fichier .pub, le serveur dit d'abord s'il accepte la clé : on ne demande
-    // donc la phrase de passe que si elle peut servir.
-    let cached = if encrypted { cache.passphrase() } else { None };
-    if !encrypted || cached.is_some() || pubkey.is_some() {
-        match attempt(cached.as_deref()) {
-            Ok(()) => {
-                cache.set_passphrase(cached);
-                return Ok(true);
-            }
-            Err(e) if is_connection_error(&e) => return Err(st.lost(&e)),
+    if !encrypted {
+        return match attempt(None) {
+            Ok(()) => Ok(true),
+            Err(e) if is_connection_error(&e) => Err(st.lost(&e)),
             Err(e) => {
-                if !encrypted || session_code(&e) == Some(-18) {
-                    st.rejected += 1;
-                    notes.push(format!("Clé {} : {}", key.display(), describe(&e)));
-                    return Ok(false);
-                }
+                st.rejected += 1;
+                notes.push(format!("Clé {} : {}", key.display(), describe(&e)));
+                Ok(false)
             }
-        }
+        };
     }
 
-    for i in 0..3 {
-        let message = if i == 0 {
-            format!("Phrase de passe de la clé {}", key.display())
-        } else {
-            format!("Phrase de passe incorrecte. Nouvel essai pour {}", key.display())
-        };
-        let pass = match prompter.ask(PromptKind::Secret { title: "Clé privée chiffrée".into(), message }) {
-            PromptReply::Text(mut v) if !v.is_empty() => v.swap_remove(0),
-            _ => {
-                notes.push(format!("Clé {} : phrase de passe non fournie.", key.display()));
-                return Ok(false);
-            }
-        };
-        match attempt(Some(&pass)) {
-            Ok(()) => {
-                cache.set_passphrase(Some(pass));
-                return Ok(true);
-            }
+    // Clé chiffrée. Sans phrase de passe connue mais avec le fichier .pub,
+    // le serveur dit d'abord s'il accepte la clé : la phrase de passe n'est
+    // demandée que si elle peut servir.
+    let id = SecretId::Passphrase(key.to_path_buf());
+    let known = known_secret(cache.passphrase(), &id);
+    if known.is_none() && pubkey.is_some() {
+        match attempt(None) {
+            Ok(()) => return Ok(true),
             Err(e) if is_connection_error(&e) => return Err(st.lost(&e)),
             Err(e) if session_code(&e) == Some(-18) => {
                 st.rejected += 1;
-                notes.push(format!("Clé {} : refusée par le serveur.", key.display()));
+                notes.push(format!("Clé {} : {}", key.display(), describe(&e)));
                 return Ok(false);
             }
             Err(_) => {}
         }
     }
-    notes.push(format!("Clé {} : phrase de passe incorrecte.", key.display()));
-    Ok(false)
+    let texts = SecretTexts {
+        title: "Clé privée chiffrée".into(),
+        first: format!("Phrase de passe de la clé {}", key.display()),
+        retry: format!("Phrase de passe incorrecte. Nouvel essai pour {}", key.display()),
+        password: false,
+    };
+    let outcome = use_secret(&id, known, &texts, prompter, |pass| match attempt(Some(pass)) {
+        Ok(()) => Ok(Outcome::Accepted),
+        Err(e) if is_connection_error(&e) => Err(st.lost(&e)),
+        Err(e) if session_code(&e) == Some(-18) => Ok(Outcome::Refused),
+        Err(_) => Ok(Outcome::Wrong),
+    })?;
+    match outcome {
+        SecretUse::Accepted(pass) => {
+            cache.set_passphrase(Some(pass));
+            Ok(true)
+        }
+        SecretUse::Refused => {
+            st.rejected += 1;
+            notes.push(format!("Clé {} : refusée par le serveur.", key.display()));
+            Ok(false)
+        }
+        SecretUse::Cancelled => {
+            notes.push(format!("Clé {} : phrase de passe non fournie.", key.display()));
+            Ok(false)
+        }
+        SecretUse::Failed => {
+            notes.push(format!("Clé {} : phrase de passe incorrecte.", key.display()));
+            Ok(false)
+        }
+    }
+}
+
+/// Résultat d'un essai d'authentification avec un secret.
+enum Outcome {
+    Accepted,
+    /// Secret incorrect : un autre peut réussir.
+    Wrong,
+    /// Refusé quel que soit le secret (clé inconnue du serveur…).
+    Refused,
+}
+
+enum SecretUse {
+    Accepted(String),
+    Refused,
+    Cancelled,
+    Failed,
+}
+
+struct SecretTexts {
+    title: String,
+    first: String,
+    retry: String,
+    /// Mot de passe (sinon phrase de passe), pour les messages.
+    password: bool,
+}
+
+/// Secret déjà connu : celui de la session (cache), sinon celui du trousseau
+/// (le booléen l'indique).
+fn known_secret(cached: Option<String>, id: &SecretId) -> Option<(String, bool)> {
+    cached.map(|c| (c, false)).or_else(|| secrets::load(id).map(|s| (s, true)))
+}
+
+/// Essaie le secret connu, puis le demande ; trois essais en tout. Un secret
+/// du trousseau refusé en est retiré ; un secret saisi avec « Mémoriser »
+/// coché y est enregistré une fois accepté.
+fn use_secret(
+    id: &SecretId,
+    known: Option<(String, bool)>,
+    texts: &SecretTexts,
+    prompter: &dyn Prompter,
+    mut attempt: impl FnMut(&str) -> Result<Outcome>,
+) -> Result<SecretUse> {
+    let mut tries = 3;
+    let mut failed = false;
+    if let Some((value, from_store)) = known {
+        tries -= 1;
+        match attempt(&value)? {
+            Outcome::Accepted => return Ok(SecretUse::Accepted(value)),
+            Outcome::Refused => return Ok(SecretUse::Refused),
+            Outcome::Wrong => {
+                failed = true;
+                if from_store {
+                    let _ = secrets::forget(id);
+                    prompter.status(if texts.password {
+                        "Le mot de passe mémorisé a été refusé : il est retiré du trousseau."
+                    } else {
+                        "La phrase de passe mémorisée a été refusée : elle est retirée du trousseau."
+                    });
+                }
+            }
+        }
+    }
+    let can_remember = secrets::available();
+    for _ in 0..tries {
+        let message = if failed { &texts.retry } else { &texts.first };
+        let reply = prompter.ask(PromptKind::Secret { title: texts.title.clone(), message: message.clone(), can_remember });
+        let (value, remember) = match reply.into_text() {
+            Some((mut v, remember)) if !v.is_empty() => (v.swap_remove(0), remember),
+            _ => return Ok(SecretUse::Cancelled),
+        };
+        match attempt(&value)? {
+            Outcome::Accepted => {
+                if remember {
+                    remember_secret(id, &value, texts.password, prompter);
+                }
+                return Ok(SecretUse::Accepted(value));
+            }
+            Outcome::Refused => return Ok(SecretUse::Refused),
+            Outcome::Wrong => failed = true,
+        }
+    }
+    Ok(SecretUse::Failed)
+}
+
+fn remember_secret(id: &SecretId, value: &str, password: bool, prompter: &dyn Prompter) {
+    let msg = match (secrets::save(id, value), password) {
+        (Ok(()), true) => "Mot de passe mémorisé dans le trousseau du système.".to_string(),
+        (Ok(()), false) => "Phrase de passe mémorisée dans le trousseau du système.".to_string(),
+        (Err(e), true) => format!("Mot de passe non mémorisé : {e}"),
+        (Err(e), false) => format!("Phrase de passe non mémorisée : {e}"),
+    };
+    prompter.status(&msg);
 }
 
 fn is_password_prompt(text: &str) -> bool {
@@ -524,6 +627,13 @@ struct KbdPrompter<'a> {
     cached: Option<String>,
     captured: Option<String>,
     cancelled: bool,
+    can_remember: bool,
+    /// « Mémoriser » coché pour le mot de passe saisi.
+    remember: bool,
+    /// Le mot de passe connu (`cached`) a été envoyé.
+    used_cached: bool,
+    /// … puis le serveur a redemandé le mot de passe : il était refusé.
+    cached_rejected: bool,
 }
 
 impl KeyboardInteractivePrompt for KbdPrompter<'_> {
@@ -532,9 +642,15 @@ impl KeyboardInteractivePrompt for KbdPrompter<'_> {
             return Vec::new();
         }
         let single_pw = prompts.len() == 1 && !prompts[0].echo && is_password_prompt(&prompts[0].text);
-        if single_pw && let Some(p) = self.cached.take() {
-            self.captured = Some(p.clone());
-            return vec![p];
+        if single_pw {
+            if let Some(p) = self.cached.take() {
+                self.used_cached = true;
+                self.captured = Some(p.clone());
+                return vec![p];
+            }
+            if self.used_cached {
+                self.cached_rejected = true;
+            }
         }
         if self.cancelled {
             return vec![String::new(); prompts.len()];
@@ -543,16 +659,18 @@ impl KeyboardInteractivePrompt for KbdPrompter<'_> {
             title: self.title.clone(),
             instructions: instructions.to_string(),
             prompts: prompts.iter().map(|p| (p.text.to_string(), p.echo)).collect(),
+            can_remember: single_pw && self.can_remember,
         };
-        match self.prompter.ask(kind) {
-            PromptReply::Text(mut v) => {
+        match self.prompter.ask(kind).into_text() {
+            Some((mut v, remember)) => {
                 v.resize(prompts.len(), String::new());
                 if single_pw {
                     self.captured = Some(v[0].clone());
+                    self.remember = remember;
                 }
                 v
             }
-            _ => {
+            None => {
                 self.cancelled = true;
                 vec![String::new(); prompts.len()]
             }
@@ -565,51 +683,55 @@ fn try_password(
     sess: &Session,
     user: &str,
     methods: &str,
-    target: &str,
+    prof: &ServerProfile,
     cache: &AuthCache,
     prompter: &dyn Prompter,
     st: &AuthState,
     notes: &mut Vec<String>,
 ) -> Result<bool> {
     let has = |m: &str| methods.split(',').any(|x| x.trim() == m);
+    let target = prof.target();
+    let id = SecretId::password(user, &prof.host, prof.port);
     if has("password") {
-        let mut pw = cache.password();
-        for i in 0..3 {
-            let p = match pw.take() {
-                Some(p) => p,
-                None => {
-                    let message = if i == 0 {
-                        format!("Mot de passe pour {target}")
-                    } else {
-                        format!("Mot de passe incorrect. Nouvel essai pour {target}")
-                    };
-                    match prompter.ask(PromptKind::Secret { title: "Mot de passe".into(), message }) {
-                        PromptReply::Text(mut v) if !v.is_empty() => v.swap_remove(0),
-                        _ => {
-                            notes.push("Mot de passe : saisie annulée.".into());
-                            return Ok(false);
-                        }
-                    }
-                }
-            };
-            match sess.userauth_password(user, &p) {
-                Ok(()) => {
-                    cache.set_password(p);
-                    return Ok(true);
-                }
-                Err(e) if is_connection_error(&e) => return Err(st.lost(&e)),
-                Err(_) => {}
+        let texts = SecretTexts {
+            title: "Mot de passe".into(),
+            first: format!("Mot de passe pour {target}"),
+            retry: format!("Mot de passe incorrect. Nouvel essai pour {target}"),
+            password: true,
+        };
+        let known = known_secret(cache.password(), &id);
+        let outcome = use_secret(&id, known, &texts, prompter, |p| match sess.userauth_password(user, p) {
+            Ok(()) => Ok(Outcome::Accepted),
+            Err(e) if is_connection_error(&e) => Err(st.lost(&e)),
+            Err(_) => Ok(Outcome::Wrong),
+        })?;
+        match outcome {
+            SecretUse::Accepted(p) => {
+                cache.set_password(p);
+                Ok(true)
+            }
+            SecretUse::Cancelled => {
+                notes.push("Mot de passe : saisie annulée.".into());
+                Ok(false)
+            }
+            SecretUse::Refused | SecretUse::Failed => {
+                notes.push("Mot de passe : refusé.".into());
+                Ok(false)
             }
         }
-        notes.push("Mot de passe : refusé.".into());
-        Ok(false)
     } else if has("keyboard-interactive") {
+        let known = known_secret(cache.password(), &id);
+        let stored = known.as_ref().filter(|k| k.1).map(|k| k.0.clone());
         let mut kbd = KbdPrompter {
             prompter,
             title: format!("Authentification de {target}"),
-            cached: cache.password(),
+            cached: known.map(|k| k.0),
             captured: None,
             cancelled: false,
+            can_remember: secrets::available(),
+            remember: false,
+            used_cached: false,
+            cached_rejected: false,
         };
         // La saisie (OTP…) peut être longue : pas de délai pendant cet appel.
         let previous_timeout = sess.timeout();
@@ -630,8 +752,17 @@ fn try_password(
             }
         }
         sess.set_timeout(previous_timeout);
+        // Mot de passe du trousseau redemandé par le serveur : périmé. (Un
+        // échec du code à usage unique qui suit ne le met pas en cause.)
+        if stored.is_some() && kbd.cached_rejected {
+            let _ = secrets::forget(&id);
+            prompter.status("Le mot de passe mémorisé a été refusé : il est retiré du trousseau.");
+        }
         if ok {
             if let Some(p) = kbd.captured {
+                if kbd.remember {
+                    remember_secret(&id, &p, true, prompter);
+                }
                 cache.set_password(p);
             }
             Ok(true)
@@ -718,4 +849,62 @@ pub fn chmod_remote(sftp: &Sftp, path: &Path, mode: u32) -> Result<(), ssh2::Err
             mtime: None,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    /// Répond toujours « saisi », avec « Mémoriser » coché.
+    struct Typing;
+
+    impl Prompter for Typing {
+        fn ask(&self, _kind: PromptKind) -> PromptReply {
+            PromptReply::TextRemember(vec!["saisi".into()])
+        }
+    }
+
+    fn kbd(prompter: &dyn Prompter) -> KbdPrompter<'_> {
+        KbdPrompter {
+            prompter,
+            title: "test".into(),
+            cached: Some("mémorisé".into()),
+            captured: None,
+            cancelled: false,
+            can_remember: true,
+            remember: false,
+            used_cached: false,
+            cached_rejected: false,
+        }
+    }
+
+    fn ask(k: &mut KbdPrompter, text: &'static str, echo: bool) -> Vec<String> {
+        k.prompt("alice", "", &[ssh2::Prompt { text: Cow::Borrowed(text), echo }])
+    }
+
+    #[test]
+    fn stored_password_is_only_blamed_when_asked_again() {
+        // Mot de passe puis code à usage unique : le mot de passe mémorisé
+        // n'est pas mis en cause, même si le code échoue ensuite.
+        let p = Typing;
+        let mut k = kbd(&p);
+        assert_eq!(ask(&mut k, "Password: ", false), ["mémorisé"]);
+        assert_eq!(ask(&mut k, "Verification code: ", true), ["saisi"]);
+        assert!(!k.cached_rejected);
+
+        // Code seul : le mot de passe mémorisé ne sert pas, n'est pas en cause.
+        let mut k = kbd(&p);
+        ask(&mut k, "Verification code: ", true);
+        assert!(!k.used_cached && !k.cached_rejected);
+
+        // Mot de passe redemandé après l'envoi du mot de passe mémorisé : refusé.
+        let mut k = kbd(&p);
+        ask(&mut k, "Password: ", false);
+        assert_eq!(ask(&mut k, "Password: ", false), ["saisi"]);
+        assert!(k.cached_rejected);
+        assert!(k.remember, "« Mémoriser » coché pour le nouveau mot de passe");
+        assert_eq!(k.captured.as_deref(), Some("saisi"));
+    }
 }

@@ -33,13 +33,16 @@ pub struct ConflictInfo {
 
 #[derive(Debug, Clone)]
 pub enum PromptKind {
-    /// Saisie masquée (mot de passe, phrase de passe).
-    Secret { title: String, message: String },
+    /// Saisie masquée (mot de passe, phrase de passe). `can_remember` :
+    /// proposer de la mémoriser dans le trousseau du système.
+    Secret { title: String, message: String, can_remember: bool },
     /// Authentification « keyboard-interactive » (OTP, 2FA…) : (libellé, écho).
+    /// `can_remember` : un seul champ, de mot de passe.
     KeyboardInteractive {
         title: String,
         instructions: String,
         prompts: Vec<(String, bool)>,
+        can_remember: bool,
     },
     HostKey(HostKeyInfo),
     Conflict(ConflictInfo),
@@ -64,9 +67,22 @@ pub enum ConflictChoice {
 #[derive(Debug, Clone)]
 pub enum PromptReply {
     Text(Vec<String>),
+    /// Saisie validée avec « Mémoriser » coché.
+    TextRemember(Vec<String>),
     HostKey(HostKeyDecision),
     Conflict(ConflictChoice),
     Cancel,
+}
+
+impl PromptReply {
+    /// Saisie et choix « Mémoriser », pour une réponse de saisie.
+    pub fn into_text(self) -> Option<(Vec<String>, bool)> {
+        match self {
+            PromptReply::Text(v) => Some((v, false)),
+            PromptReply::TextRemember(v) => Some((v, true)),
+            _ => None,
+        }
+    }
 }
 
 pub struct PromptRequest {

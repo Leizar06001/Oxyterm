@@ -146,7 +146,7 @@ fn browse_worker(
             BrowseCmd::Rename { from, to } => conn
                 .sftp
                 .rename(&from, &to, None)
-                .map(|_| SessionEvent::OpDone(format!("Renommé : {} → {}", from.display(), to.display())))
+                .map(|_| SessionEvent::OpDone(format!("Renommé : {} ➡ {}", from.display(), to.display())))
                 .or_else(|e| op_error(e, format!("Renommage de {}", from.display()))),
             BrowseCmd::Chmod { path, mode } => ssh::chmod_remote(&conn.sftp, &path, mode)
                 .map(|_| SessionEvent::OpDone(format!("Droits de {} : {:o}", path.display(), mode & 0o7777)))

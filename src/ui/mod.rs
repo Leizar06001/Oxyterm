@@ -1,29 +1,35 @@
 //! Interface graphique (egui/eframe).
 
 mod dialogs;
+mod home;
 mod pane;
+mod split;
 mod screenshot;
 mod serial_tab;
+mod sidebar;
 mod tab;
 mod term_tab;
 mod terminal;
 mod tunnels;
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, DragAndDrop, Id, Layout, RichText, TextEdit, Ui};
 
-use crate::config::{Config, ConflictPolicy, ServerProfile, home_dir, parse_ssh_config};
+use crate::config::{Config, ConflictPolicy, SerialProfile, ServerProfile, TermPosition, home_dir, parse_ssh_config};
 use crate::fsentry;
+use crate::secrets::SecretId;
+use crate::serial::PortInfo;
 use crate::session::Notify;
 use crate::transfer::{Direction, JobState};
 
 use crate::edit::EditState;
 use crate::tunnel::TunnelSpec;
-use dialogs::{Dialog, DialogResult, PrefsForm, ServerForm, TunnelForm};
+use dialogs::{Dialog, DialogResult, PrefsForm, SerialForm, ServerForm, TunnelForm};
+use home::Launch;
 use pane::{DragPayload, PaneAction, PaneOpts, Side};
 use tab::{ConnState, LogLevel, LogLine, RemoteSide, SessionTab};
 use serial_tab::SerialTab;
@@ -37,8 +43,19 @@ enum BottomTab {
     Log,
 }
 
+/// Onglets de la liste de gauche.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum SideTab {
+    Ssh,
+    Serial,
+    Tunnels,
+}
+
 enum ServerAction {
+    /// Fichiers du serveur dans un nouvel onglet.
     Connect(u64),
+    /// Fichiers et terminal du serveur.
+    FilesTerminal(u64),
     /// Afficher le serveur dans un volet de l'onglet actif.
     ShowIn(u64, Side),
     Edit(u64),
@@ -50,6 +67,8 @@ enum ServerAction {
     NewTunnel(u64),
     /// Terminal SSH sur ce serveur.
     Terminal(u64),
+    /// Retirer du trousseau les secrets mémorisés pour ce serveur.
+    ForgetSecrets(u64),
 }
 
 /// Onglet en mode texte : port série ou shell.
@@ -102,6 +121,9 @@ struct DebugOpts {
     start: Instant,
 }
 
+/// Message pour la barre d'état : (texte, erreur ?).
+type Flash = (String, bool);
+
 pub struct OxyApp {
     config: Config,
     config_path: PathBuf,
@@ -116,8 +138,16 @@ pub struct OxyApp {
     /// Onglet série ou terminal affiché (exclusif avec `active` et `tunnels_page`).
     active_console: Option<usize>,
     dialog: Option<Dialog>,
+    /// Onglet affiché dans la liste de gauche.
+    side_tab: SideTab,
+    /// Recherches de la liste de gauche (une par onglet).
     server_filter: String,
+    serial_filter: String,
+    tunnel_filter: String,
     selected_server: Option<u64>,
+    selected_serial: Option<u64>,
+    /// Ports série détectés (actualisés à la demande : la détection lit le système).
+    ports: Vec<PortInfo>,
     quick: String,
     flash: Option<(String, bool, Instant)>,
     bottom: BottomTab,
@@ -127,6 +157,8 @@ pub struct OxyApp {
     keyboard_free: bool,
     next_tab_id: u64,
     notify: Notify,
+    /// Résultats des opérations sur le trousseau (faites hors de l'interface).
+    secret_results: (Sender<Flash>, Receiver<Flash>),
     debug: DebugOpts,
 }
 
@@ -158,14 +190,20 @@ impl OxyApp {
             consoles: Vec::new(),
             active_console: None,
             dialog: None,
+            side_tab: SideTab::Ssh,
             server_filter: String::new(),
+            serial_filter: String::new(),
+            tunnel_filter: String::new(),
             selected_server: None,
+            selected_serial: None,
+            ports: crate::serial::list_ports(),
             quick: String::new(),
             flash,
             bottom: BottomTab::Transfers,
             quit_confirmed: false,
             keyboard_free: true,
             next_tab_id: 1,
+            secret_results: mpsc::channel(),
             notify,
             debug: DebugOpts {
                 screenshot: std::env::var_os("OXYTERM_SCREENSHOT").map(PathBuf::from),
@@ -269,6 +307,64 @@ impl OxyApp {
         self.show_console(self.consoles.len() - 1);
     }
 
+    /// Ouvre une configuration série enregistrée et s'y connecte si le port est branché.
+    fn open_serial_profile(&mut self, profile: u64) {
+        let Some(p) = self.config.serial_profile(profile).cloned() else { return };
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab = SerialTab::from_profile(id, &p, self.notify.clone());
+        if let Err(e) = tab.connect_if_present() {
+            self.set_flash(e, true);
+        }
+        self.consoles.push(Console::Serial(tab));
+        self.show_console(self.consoles.len() - 1);
+    }
+
+    /// Ouvre un port détecté avec les derniers réglages utilisés.
+    fn open_serial_port(&mut self, port: &str) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let settings = crate::serial::SerialSettings { port: port.to_string(), ..self.config.settings.serial.clone() };
+        let mut tab = SerialTab::new(id, settings, self.notify.clone());
+        tab.settings.port = port.to_string();
+        tab.connect();
+        self.config.settings.serial = tab.settings.clone();
+        self.save_config();
+        self.consoles.push(Console::Serial(tab));
+        self.show_console(self.consoles.len() - 1);
+    }
+
+    /// Formulaire d'une nouvelle configuration série (derniers réglages, port éventuel).
+    fn new_serial_profile(&mut self, port: Option<String>) {
+        let mut settings = self.config.settings.serial.clone();
+        if let Some(port) = port {
+            settings.port = port;
+        }
+        let profile = SerialProfile { id: 0, name: String::new(), group: String::new(), settings };
+        self.dialog = Some(Dialog::Serial(Box::new(SerialForm::new(profile, true, None))));
+    }
+
+    /// Modifier (ou dupliquer) une configuration série.
+    fn edit_serial_profile(&mut self, id: u64, duplicate: bool) {
+        let Some(mut p) = self.config.serial_profile(id).cloned() else { return };
+        if duplicate {
+            p.id = 0;
+            p.name = format!("{} (copie)", p.name);
+        }
+        self.dialog = Some(Dialog::Serial(Box::new(SerialForm::new(p, duplicate, None))));
+    }
+
+    /// Connexion rapide : `utilisateur@hôte:port` saisi dans le champ.
+    fn quick_connect(&mut self) {
+        match ServerProfile::parse_quick(&self.quick, 0) {
+            Some(p) => {
+                self.quick.clear();
+                self.open_session(p);
+            }
+            None => self.set_flash("Format attendu : utilisateur@hôte ou utilisateur@hôte:port", true),
+        }
+    }
+
     fn open_terminal(&mut self, target: TermTarget) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -286,6 +382,24 @@ impl OxyApp {
             Some(a) if a == idx => None,
             other => other,
         };
+    }
+
+    /// Retire des secrets du trousseau, dans un thread (l'accès au trousseau
+    /// peut attendre son déverrouillage). `done` : message en cas de succès.
+    fn forget_secrets(&self, ids: Vec<SecretId>, done: Option<String>) {
+        let tx = self.secret_results.0.clone();
+        let notify = self.notify.clone();
+        std::thread::spawn(move || {
+            let errors: Vec<String> = ids.iter().filter_map(|id| crate::secrets::forget(id).err()).collect();
+            let msg = match errors.first() {
+                Some(e) => Some((format!("Trousseau du système : {e}"), true)),
+                None => done.map(|d| (d, false)),
+            };
+            if let Some(m) = msg {
+                let _ = tx.send(m);
+                notify();
+            }
+        });
     }
 
     fn tunnel_form(&mut self, spec: TunnelSpec, is_new: bool) {
@@ -379,6 +493,14 @@ impl OxyApp {
                     self.handle_server_action(ServerAction::Import);
                     ui.close();
                 }
+                if ui.button("➕ Nouvelle configuration série…").clicked() {
+                    self.launch(Launch::NewSerial(None));
+                    ui.close();
+                }
+                if ui.button("➕ Nouveau tunnel…").clicked() {
+                    self.launch(Launch::NewTunnel);
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("⚙ Préférences…").clicked() {
                     self.dialog = Some(Dialog::Preferences(Box::new(PrefsForm::new(&self.config.settings))));
@@ -404,7 +526,23 @@ impl OxyApp {
                     }
                     ui.close();
                 }
-                if ui.add_enabled(has, egui::Button::new("✕ Fermer l'onglet")).clicked() {
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new("↔ Inverser les volets")).clicked() {
+                    if let Some(i) = active {
+                        self.tabs[i].swap_panes();
+                    }
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new("🖥 Terminal à côté des fichiers")).clicked() {
+                    if let Some(i) = active
+                        && let Err(e) = self.tabs[i].toggle_terminal()
+                    {
+                        self.set_flash(e, true);
+                    }
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new("🗙 Fermer l'onglet")).clicked() {
                     if let Some(i) = active {
                         self.close_tab(i);
                     }
@@ -422,7 +560,7 @@ impl OxyApp {
                     self.open_terminal(TermTarget::Local);
                     ui.close();
                 }
-                if ui.button("🔌 Terminal série…").clicked() {
+                if ui.button("🔌 Terminal série (derniers réglages)").clicked() {
                     self.open_serial();
                     ui.close();
                 }
@@ -451,176 +589,16 @@ impl OxyApp {
                 );
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if go || enter {
-                    match ServerProfile::parse_quick(&self.quick, 0) {
-                        Some(p) => {
-                            self.quick.clear();
-                            self.open_session(p);
-                        }
-                        None => self.set_flash("Format attendu : utilisateur@hôte ou utilisateur@hôte:port", true),
-                    }
+                    self.quick_connect();
                 }
             });
         });
-    }
-
-    // ------------------------------------------------------------------
-    // Liste des serveurs
-    // ------------------------------------------------------------------
-
-    fn servers_panel(&mut self, ui: &mut Ui) {
-        let mut action = None;
-        ui.horizontal(|ui| {
-            ui.heading("Serveurs");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("➕").on_hover_text("Nouveau serveur").clicked() {
-                    action = Some(ServerAction::New);
-                }
-                if ui.button("📥").on_hover_text("Importer depuis ~/.ssh/config").clicked() {
-                    action = Some(ServerAction::Import);
-                }
-            });
-        });
-        ui.add(TextEdit::singleline(&mut self.server_filter).hint_text("🔍 Rechercher").desired_width(f32::INFINITY));
-        ui.add_space(4.0);
-
-        let filter = self.server_filter.to_lowercase();
-        let mut groups: BTreeMap<String, Vec<&ServerProfile>> = BTreeMap::new();
-        for s in &self.config.servers {
-            let hay = format!("{} {} {} {}", s.name, s.host, s.username, s.group).to_lowercase();
-            if filter.is_empty() || hay.contains(&filter) {
-                groups.entry(s.group.clone()).or_default().push(s);
-            }
-        }
-        for list in groups.values_mut() {
-            list.sort_by(|a, b| fsentry::natural_cmp(&a.display_name(), &b.display_name()));
-        }
-
-        let bottom_h = 2.0 * ui.spacing().interact_size.y + 16.0;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height((ui.available_height() - bottom_h).max(50.0))
-            .show(ui, |ui| {
-                if self.config.servers.is_empty() {
-                    ui.weak("Aucun serveur enregistré.");
-                    ui.add_space(4.0);
-                    if ui.link("➕ Ajouter un serveur").clicked() {
-                        action = Some(ServerAction::New);
-                    }
-                    if ui.link("📥 Importer ~/.ssh/config").clicked() {
-                        action = Some(ServerAction::Import);
-                    }
-                }
-                let selected = self.selected_server;
-                let has_tab = self.active.is_some();
-                let row = |ui: &mut Ui, s: &ServerProfile, action: &mut Option<ServerAction>, sel: &mut Option<u64>| {
-                    let resp = ui
-                        .selectable_label(selected == Some(s.id), format!("🖥 {}", s.display_name()))
-                        .on_hover_text(s.target());
-                    if resp.clicked() {
-                        *sel = Some(s.id);
-                    }
-                    if resp.double_clicked() {
-                        *action = Some(ServerAction::Connect(s.id));
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button("🔌 Se connecter (nouvel onglet)").clicked() {
-                            *action = Some(ServerAction::Connect(s.id));
-                            ui.close();
-                        }
-                        if ui.button("🖥 Ouvrir un terminal").clicked() {
-                            *action = Some(ServerAction::Terminal(s.id));
-                            ui.close();
-                        }
-                        for side in Side::BOTH {
-                            let label = match side {
-                                Side::Left => "⬅ Afficher dans le volet gauche",
-                                Side::Right => "➡ Afficher dans le volet droit",
-                            };
-                            if ui
-                                .add_enabled(has_tab, egui::Button::new(label))
-                                .on_hover_text("Dans l'onglet actif : deux serveurs côte à côte permettent la copie directe")
-                                .on_disabled_hover_text("Ouvrez d'abord un onglet")
-                                .clicked()
-                            {
-                                *action = Some(ServerAction::ShowIn(s.id, side));
-                                ui.close();
-                            }
-                        }
-                        if ui.button("✏ Modifier…").clicked() {
-                            *action = Some(ServerAction::Edit(s.id));
-                            ui.close();
-                        }
-                        if ui.button("🗐 Dupliquer").clicked() {
-                            *action = Some(ServerAction::Duplicate(s.id));
-                            ui.close();
-                        }
-                        if ui.button("🔀 Nouveau tunnel…").clicked() {
-                            *action = Some(ServerAction::NewTunnel(s.id));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("🗑 Supprimer").clicked() {
-                            *action = Some(ServerAction::Delete(s.id));
-                            ui.close();
-                        }
-                    });
-                };
-                let mut sel = self.selected_server;
-                for (group, list) in &groups {
-                    if group.is_empty() {
-                        for s in list {
-                            row(ui, s, &mut action, &mut sel);
-                        }
-                    } else {
-                        egui::CollapsingHeader::new(format!("📂 {group}"))
-                            .id_salt(("group", group))
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for s in list {
-                                    row(ui, s, &mut action, &mut sel);
-                                }
-                            });
-                    }
-                }
-                self.selected_server = sel;
-            });
-
-        ui.separator();
-        let sel = self.selected_server.filter(|id| self.config.server(*id).is_some());
-        ui.horizontal(|ui| {
-            if ui.add_enabled(sel.is_some(), egui::Button::new("🔌 Connecter")).clicked()
-                && let Some(id) = sel
-            {
-                action = Some(ServerAction::Connect(id));
-            }
-            if ui.add_enabled(sel.is_some(), egui::Button::new("🖥")).on_hover_text("Ouvrir un terminal").clicked()
-                && let Some(id) = sel
-            {
-                action = Some(ServerAction::Terminal(id));
-            }
-            if ui.add_enabled(sel.is_some(), egui::Button::new("✏")).on_hover_text("Modifier").clicked()
-                && let Some(id) = sel
-            {
-                action = Some(ServerAction::Edit(id));
-            }
-            if ui.add_enabled(sel.is_some(), egui::Button::new("🗑")).on_hover_text("Supprimer").clicked()
-                && let Some(id) = sel
-            {
-                action = Some(ServerAction::Delete(id));
-            }
-        });
-        if let Some(a) = action {
-            self.handle_server_action(a);
-        }
     }
 
     fn handle_server_action(&mut self, action: ServerAction) {
         match action {
-            ServerAction::Connect(id) => {
-                if let Some(p) = self.config.server(id).cloned() {
-                    self.open_session(p);
-                }
-            }
+            ServerAction::Connect(id) => self.launch(Launch::Files(id)),
+            ServerAction::FilesTerminal(id) => self.launch(Launch::FilesTerminal(id)),
             ServerAction::ShowIn(id, side) => {
                 if let (Some(i), Some(p)) = (self.active, self.config.server(id).cloned()) {
                     self.tabs[i].set_location(side, Some(p));
@@ -652,11 +630,16 @@ impl OxyApp {
                 self.show_tunnels();
                 self.tunnel_form(TunnelSpec { server_id: id, ..TunnelSpec::default() }, true);
             }
-            ServerAction::Terminal(id) => {
-                if let Some(p) = self.config.server(id).cloned() {
-                    self.open_terminal(TermTarget::Ssh(Box::new(p)));
+            ServerAction::ForgetSecrets(id) => {
+                if let Some(p) = self.config.server(id) {
+                    let mut ids = vec![SecretId::password(&p.effective_user(), &p.host, p.port)];
+                    if let Some(k) = p.key_path.as_ref().filter(|k| !k.as_os_str().is_empty()) {
+                        ids.push(SecretId::Passphrase(k.clone()));
+                    }
+                    self.forget_secrets(ids, Some(format!("Secrets de « {} » retirés du trousseau", p.display_name())));
                 }
             }
+            ServerAction::Terminal(id) => self.launch(Launch::Terminal(id)),
         }
     }
 
@@ -734,7 +717,7 @@ impl OxyApp {
         }
         let tab = &self.tabs[idx];
         if tab.edits.is_empty() {
-            ui.weak("Aucun fichier en cours d'édition. Clic droit sur un fichier distant → « Modifier avec l'éditeur local ». Chaque enregistrement dans l'éditeur renvoie le fichier sur le serveur.");
+            ui.weak("Aucun fichier en cours d'édition. Clic droit sur un fichier distant ➡ « Modifier avec l'éditeur local ». Chaque enregistrement dans l'éditeur renvoie le fichier sur le serveur.");
             return;
         }
         let waiting = tab.prompts.iter().any(|p| p.origin == tab::PromptOrigin::Transfers);
@@ -844,7 +827,7 @@ impl OxyApp {
                         Direction::Relay => "↔",
                     };
                     ui.label(icon)
-                        .on_hover_text(format!("{} : {} → {}", job.direction.noun(), job.src.label, job.dst.label));
+                        .on_hover_text(format!("{} : {} ➡ {}", job.direction.noun(), job.src.label, job.dst.label));
                     ui.allocate_ui_with_layout(
                         egui::vec2(200.0, ui.spacing().interact_size.y),
                         Layout::left_to_right(Align::Center),
@@ -855,7 +838,7 @@ impl OxyApp {
                     )
                     .inner
                     .on_hover_text(format!(
-                        "{} :\n{}\n→ {} : {}",
+                        "{} :\n{}\n➡ {} : {}",
                         job.src.label,
                         job.items.iter().map(|i| i.src.display().to_string()).collect::<Vec<_>>().join("\n"),
                         job.dst.label,
@@ -949,28 +932,45 @@ impl OxyApp {
     // ------------------------------------------------------------------
 
     fn tab_bar(&mut self, ui: &mut Ui) {
-        let (mut close, mut select, mut close_console, mut select_console) = (None, None, None, None);
+        enum TabCmd {
+            Select(usize),
+            Close(usize),
+            CloseOthers(usize),
+            Duplicate(usize),
+            Reconnect(usize),
+            SelectConsole(usize),
+            CloseConsole(usize),
+        }
+        let mut cmd = None;
+        let mut launch = None;
         egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let home = self.active.is_none() && !self.tunnels_page && self.active_console.is_none();
-                if ui.selectable_label(home, "🏠 Accueil").clicked() {
+                if ui.selectable_label(home, "🏠 Accueil").on_hover_text("Nouvelle session de tout type, sessions récentes").clicked() {
                     self.show_home();
                 }
-                ui.separator();
-                let mut label = "🔀 Tunnels".to_string();
-                let n = self.tunnels.running_count();
-                if n > 0 {
-                    label.push_str(&format!(" ({n})"));
+                let resp = ui.menu_button("➕", |ui| home::new_session_menu(ui, &self.config, &self.ports, &mut launch));
+                if resp.response.clicked() {
+                    self.ports = crate::serial::list_ports();
                 }
-                if !self.tunnels.prompts.is_empty() {
-                    label.push_str(" ❗");
-                }
-                if ui
-                    .selectable_label(self.tunnels_page, label)
-                    .on_hover_text("Tunnels SSH : redirections de ports et proxy SOCKS")
-                    .clicked()
-                {
-                    self.show_tunnels();
+                resp.response.on_hover_text("Nouvelle session : fichiers, terminal SSH ou local, port série, tunnel");
+                if self.tunnels_page || self.tunnels.running_count() > 0 || !self.tunnels.prompts.is_empty() {
+                    ui.separator();
+                    let mut label = "🔀 Tunnels".to_string();
+                    let n = self.tunnels.running_count();
+                    if n > 0 {
+                        label.push_str(&format!(" ({n})"));
+                    }
+                    if !self.tunnels.prompts.is_empty() {
+                        label.push_str(" ❗");
+                    }
+                    if ui
+                        .selectable_label(self.tunnels_page, label)
+                        .on_hover_text("Tunnels SSH : redirections de ports et proxy SOCKS")
+                        .clicked()
+                    {
+                        self.show_tunnels();
+                    }
                 }
                 for (i, t) in self.tabs.iter().enumerate() {
                     let color = match t.overall_state() {
@@ -988,40 +988,102 @@ impl OxyApp {
                     if !t.prompts.is_empty() {
                         title.push_str(" ❗");
                     }
-                    if ui.selectable_label(self.active == Some(i), title).on_hover_text(t.tooltip()).clicked() {
-                        select = Some(i);
+                    let resp = ui.selectable_label(self.active == Some(i), title).on_hover_text(t.tooltip());
+                    if resp.clicked() {
+                        cmd = Some(TabCmd::Select(i));
                     }
-                    if ui.small_button("🗙").on_hover_text("Fermer l'onglet").clicked() {
-                        close = Some(i);
+                    if resp.middle_clicked() {
+                        cmd = Some(TabCmd::Close(i));
+                    }
+                    resp.context_menu(|ui| {
+                        for (label, c) in [
+                            ("🔌 Reconnecter", TabCmd::Reconnect(i)),
+                            ("🗐 Dupliquer l'onglet", TabCmd::Duplicate(i)),
+                            ("🗙 Fermer", TabCmd::Close(i)),
+                            ("Fermer les autres onglets de fichiers", TabCmd::CloseOthers(i)),
+                        ] {
+                            if ui.button(label).clicked() {
+                                cmd = Some(c);
+                                ui.close();
+                            }
+                        }
+                    });
+                    if ui.small_button("🗙").on_hover_text("Fermer l'onglet (clic du milieu sur l'onglet)").clicked() {
+                        cmd = Some(TabCmd::Close(i));
                     }
                 }
                 for (i, c) in self.consoles.iter().enumerate() {
                     ui.separator();
                     status_dot(ui, c.status_color());
-                    if ui.selectable_label(self.active_console == Some(i), c.title()).on_hover_text(c.tooltip()).clicked() {
-                        select_console = Some(i);
+                    let resp = ui.selectable_label(self.active_console == Some(i), c.title()).on_hover_text(c.tooltip());
+                    if resp.clicked() {
+                        cmd = Some(TabCmd::SelectConsole(i));
+                    }
+                    if resp.middle_clicked() {
+                        cmd = Some(TabCmd::CloseConsole(i));
                     }
                     let tip = match c {
                         Console::Serial(_) => "Fermer (le port est libéré)",
                         Console::Shell(_) => "Fermer (la session est terminée)",
                     };
                     if ui.small_button("🗙").on_hover_text(tip).clicked() {
-                        close_console = Some(i);
+                        cmd = Some(TabCmd::CloseConsole(i));
                     }
                 }
             });
         });
-        if let Some(i) = select {
-            self.show_session(i);
+        match cmd {
+            Some(TabCmd::Select(i)) => self.show_session(i),
+            Some(TabCmd::Close(i)) => self.close_tab(i),
+            Some(TabCmd::CloseOthers(i)) => {
+                let keep = self.tabs.swap_remove(i);
+                self.tabs = vec![keep];
+                self.show_session(0);
+            }
+            Some(TabCmd::Duplicate(i)) => {
+                let [l, r] = [Side::Left, Side::Right].map(|s| self.tabs[i].pane(s).remote.as_ref().map(|r| r.profile.clone()));
+                self.open_tab(l, r);
+            }
+            Some(TabCmd::Reconnect(i)) => self.tabs[i].reconnect_all(),
+            Some(TabCmd::SelectConsole(i)) => self.show_console(i),
+            Some(TabCmd::CloseConsole(i)) => self.close_console(i),
+            None => {}
         }
-        if let Some(i) = select_console {
-            self.show_console(i);
+        if let Some(l) = launch {
+            self.launch(l);
         }
-        if let Some(i) = close {
-            self.close_tab(i);
+    }
+
+    /// Ctrl+Tab / Ctrl+Maj+Tab : page suivante / précédente (accueil, tunnels,
+    /// onglets de fichiers, puis terminaux et ports série).
+    fn cycle_tabs(&mut self, forward: bool) {
+        #[derive(PartialEq)]
+        enum Page {
+            Home,
+            Tunnels,
+            Tab(usize),
+            Console(usize),
         }
-        if let Some(i) = close_console {
-            self.close_console(i);
+        let mut pages = vec![Page::Home];
+        if self.tunnels_page || self.tunnels.running_count() > 0 {
+            pages.push(Page::Tunnels);
+        }
+        pages.extend((0..self.tabs.len()).map(Page::Tab));
+        pages.extend((0..self.consoles.len()).map(Page::Console));
+        let current = match (self.active, self.active_console) {
+            (Some(i), _) => Page::Tab(i),
+            (None, Some(i)) => Page::Console(i),
+            _ if self.tunnels_page => Page::Tunnels,
+            _ => Page::Home,
+        };
+        let at = pages.iter().position(|p| *p == current).unwrap_or(0);
+        let n = pages.len();
+        let next = if forward { (at + 1) % n } else { (at + n - 1) % n };
+        match pages[next] {
+            Page::Home => self.show_home(),
+            Page::Tunnels => self.show_tunnels(),
+            Page::Tab(i) => self.show_session(i),
+            Page::Console(i) => self.show_console(i),
         }
     }
 
@@ -1029,6 +1091,7 @@ impl OxyApp {
         match &mut self.consoles[idx] {
             Console::Serial(t) => {
                 let out = t.show(ui);
+                let (tab_id, profile, settings) = (t.id, t.profile.clone(), t.settings.clone());
                 if let Some(settings) = out.connected {
                     self.config.settings.serial = settings;
                     self.save_config();
@@ -1036,9 +1099,23 @@ impl OxyApp {
                 if let Some((msg, err)) = out.flash {
                     self.set_flash(msg, err);
                 }
+                if out.save {
+                    match profile.and_then(|(id, _)| self.config.serial_profiles.iter_mut().find(|p| p.id == id)) {
+                        Some(p) => {
+                            p.settings = settings;
+                            let msg = format!("Configuration « {} » enregistrée", p.name);
+                            self.save_config();
+                            self.set_flash(msg, false);
+                        }
+                        None => {
+                            let p = SerialProfile { id: 0, name: String::new(), group: String::new(), settings };
+                            self.dialog = Some(Dialog::Serial(Box::new(SerialForm::new(p, true, Some(tab_id)))));
+                        }
+                    }
+                }
             }
             Console::Shell(t) => {
-                let out = t.show(ui);
+                let out = t.show(ui, None);
                 if let Some((msg, err)) = out.flash {
                     self.set_flash(msg, err);
                 }
@@ -1049,65 +1126,87 @@ impl OxyApp {
         }
     }
 
-    fn welcome(&mut self, ui: &mut Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.15);
-            ui.heading(RichText::new("Oxyterm").size(32.0).strong());
-            ui.label("Terminal SSH, SFTP, tunnels et port série");
-            ui.add_space(20.0);
-            ui.horizontal(|ui| {
-                let w = 470.0;
-                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                if ui.button(RichText::new("➕ Nouveau serveur").size(16.0)).clicked() {
-                    self.handle_server_action(ServerAction::New);
+    fn session_view(&mut self, ui: &mut Ui, idx: usize) {
+        // Barre de l'onglet : inverser les volets, terminal, volet local.
+        let mut error = None;
+        ui.horizontal(|ui| {
+            let tab = &mut self.tabs[idx];
+            if ui.button("↔ Inverser").on_hover_text("Échange les volets gauche et droit").clicked() {
+                tab.swap_panes();
+            }
+            let label = if tab.term.as_ref().is_some_and(|t| t.is_running()) { "🖥 Terminal •" } else { "🖥 Terminal" };
+            let resp = ui
+                .selectable_label(tab.term_visible, label)
+                .on_hover_text("Terminal sur le serveur du volet actif, à côté des fichiers (le mot de passe n'est pas redemandé)");
+            if resp.clicked() {
+                error = tab.toggle_terminal().err();
+            }
+            if tab.can_hide_local() {
+                let tip = if tab.hide_local {
+                    "Afficher le volet de cet ordinateur"
+                } else {
+                    "Masquer le volet de cet ordinateur : plus de place pour le terminal et les fichiers du serveur"
+                };
+                if ui.selectable_label(!tab.hide_local, "💻 Volet local").on_hover_text(tip).clicked() {
+                    tab.hide_local = !tab.hide_local;
                 }
-                if ui.button(RichText::new("📥 Importer ~/.ssh/config").size(16.0)).clicked() {
-                    self.handle_server_action(ServerAction::Import);
-                }
-            });
-            ui.add_space(24.0);
-            for tip in [
-                "Double-cliquez sur un serveur de la liste pour ouvrir une session.",
-                "Clic droit sur un serveur → « Ouvrir un terminal » pour un shell SSH ; Outils → Terminal local pour cette machine.",
-                "Saisissez utilisateur@hôte:port dans « Connexion rapide » pour une connexion ponctuelle.",
-                "Glissez des fichiers d'un volet à l'autre pour les transférer (dossiers compris).",
-                "Choisissez un serveur en haut d'un volet pour en afficher deux côte à côte et copier directement de l'un à l'autre.",
-                "Clic droit sur un fichier : renommer, supprimer, permissions…",
-                "Onglet « Tunnels » : redirections de ports (-L, -R) et proxy SOCKS (-D) par un serveur SSH.",
-                "Outils → Terminal série : console d'une carte (Arduino, ESP32, routeur…) sur un port USB ou série.",
-                "Raccourcis : F5 actualiser · F2 renommer · Suppr supprimer · Retour arrière dossier parent · Ctrl+A tout sélectionner",
-            ] {
-                ui.label(RichText::new(format!("• {tip}")).weak());
             }
         });
+        if let Some(e) = error {
+            self.set_flash(e, true);
+        }
+
+        let tab = &mut self.tabs[idx];
+        if tab.term_visible && tab.term.is_some() {
+            let position = self.config.settings.terminal_position;
+            let (axis, min) = match position {
+                TermPosition::Right => (split::Axis::Horizontal, [240.0, 280.0]),
+                TermPosition::Bottom => (split::Axis::Vertical, [150.0, 110.0]),
+            };
+            let id = Id::new(("term-split", tab.id, position == TermPosition::Right));
+            let [mut files, mut term] = split::split(ui, id, axis, &mut tab.term_split, min);
+            self.files_area(&mut files, idx);
+            self.terminal_panel(&mut term, idx);
+        } else {
+            self.files_area(ui, idx);
+        }
     }
 
-    fn session_view(&mut self, ui: &mut Ui, idx: usize) {
+    /// Les deux volets de fichiers côte à côte (ou le seul visible).
+    fn files_area(&mut self, ui: &mut Ui, idx: usize) {
         let show_hidden = self.config.settings.show_hidden;
         let keys_ok = self.keyboard_free && self.dialog.is_none() && self.tabs[idx].prompts.is_empty();
         let servers = &self.config.servers;
         let tab = &mut self.tabs[idx];
-        let half = (ui.available_width() / 2.0).max(200.0);
+        let hidden = tab.hidden_side();
+        if let Some(h) = hidden
+            && tab.active_side == h
+        {
+            tab.active_side = h.other();
+        }
         let mut out = [PaneOutput::default(), PaneOutput::default()];
-
-        let [out_l, out_r] = &mut out;
-        let left_resp = egui::Panel::left(Id::new(("left-pane", tab.id)))
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 6, top: 0, bottom: 0 }))
-            .resizable(true)
-            .default_size(half)
-            .size_range(200.0..=ui.available_width() - 200.0)
-            .show(ui, |ui| *out_l = pane_column(ui, tab, Side::Left, servers, show_hidden, keys_ok));
-        let right_resp = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 6, right: 0, top: 0, bottom: 0 }))
-            .show(ui, |ui| *out_r = pane_column(ui, tab, Side::Right, servers, show_hidden, keys_ok));
+        let mut rects = [egui::Rect::NOTHING; 2];
+        match hidden {
+            Some(h) => {
+                let side = h.other();
+                rects[side.idx()] = ui.available_rect_before_wrap();
+                out[side.idx()] = pane_column(ui, tab, side, servers, show_hidden, keys_ok);
+            }
+            None => {
+                let id = Id::new(("pane-split", tab.id));
+                let [mut left, mut right] = split::split(ui, id, split::Axis::Horizontal, &mut tab.split, [220.0, 220.0]);
+                rects = [left.max_rect(), right.max_rect()];
+                out[0] = pane_column(&mut left, tab, Side::Left, servers, show_hidden, keys_ok);
+                out[1] = pane_column(&mut right, tab, Side::Right, servers, show_hidden, keys_ok);
+            }
+        }
 
         // Le volet qui reçoit un clic devient actif (raccourcis clavier).
-        if ui.input(|i| i.pointer.any_pressed()) {
-            if left_resp.response.contains_pointer() {
-                tab.active_side = Side::Left;
-            } else if right_resp.response.contains_pointer() {
-                tab.active_side = Side::Right;
-            }
+        if ui.input(|i| i.pointer.any_pressed())
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            && let Some(side) = Side::BOTH.into_iter().find(|s| rects[s.idx()].contains(pos))
+        {
+            tab.active_side = side;
         }
 
         for (side, o) in Side::BOTH.into_iter().zip(out) {
@@ -1124,6 +1223,42 @@ impl OxyApp {
                 }
             }
             self.apply_pane_actions(ui.ctx(), idx, side, o.actions);
+        }
+    }
+
+    /// Terminal à côté des volets (à droite ou en bas).
+    fn terminal_panel(&mut self, ui: &mut Ui, idx: usize) {
+        let position = self.config.settings.terminal_position;
+        let tab = &mut self.tabs[idx];
+        let targets = tab.terminal_targets();
+        let cd_dir = tab.terminal_dir();
+        let current = tab.term_end;
+        let Some(term) = tab.term.as_mut() else { return };
+        let opts = term_tab::EmbedOpts { targets: &targets, current, cd_dir, position };
+        let out = term.show(ui, Some(opts));
+        if out.restarted {
+            tab.terminal_restarted();
+        }
+        if let Some((msg, err)) = out.flash {
+            self.set_flash(msg, err);
+        }
+        for action in out.embed {
+            let tab = &mut self.tabs[idx];
+            match action {
+                term_tab::EmbedAction::Retarget(t) => {
+                    if let Err(e) = tab.open_terminal(Some(t)) {
+                        self.set_flash(e, true);
+                    }
+                }
+                term_tab::EmbedAction::Close => tab.close_terminal(),
+                term_tab::EmbedAction::TogglePosition => {
+                    self.config.settings.terminal_position = match position {
+                        TermPosition::Right => TermPosition::Bottom,
+                        TermPosition::Bottom => TermPosition::Right,
+                    };
+                    self.save_config();
+                }
+            }
         }
     }
 
@@ -1239,11 +1374,56 @@ impl OxyApp {
                 self.config.tunnels.retain(|t| t.id != id);
                 self.save_config();
             }
+            DialogResult::SaveSerial { mut profile, open, tab } => {
+                if profile.id == 0 {
+                    profile.id = self.config.next_serial_id();
+                }
+                match self.config.serial_profiles.iter_mut().find(|p| p.id == profile.id) {
+                    Some(p) => *p = profile.clone(),
+                    None => self.config.serial_profiles.push(profile.clone()),
+                }
+                // Les onglets de cette configuration (ou celui qui l'a créée) suivent son nom.
+                for c in &mut self.consoles {
+                    if let Console::Serial(t) = c
+                        && (Some(t.id) == tab || t.profile.as_ref().is_some_and(|(id, _)| *id == profile.id))
+                    {
+                        t.profile = Some((profile.id, profile.name.clone()));
+                    }
+                }
+                self.selected_serial = Some(profile.id);
+                self.side_tab = SideTab::Serial;
+                self.save_config();
+                self.set_flash(format!("Configuration « {} » enregistrée", profile.name), false);
+                if open {
+                    self.launch(Launch::Serial(profile.id));
+                }
+            }
+            DialogResult::DeleteSerial(id) => {
+                self.config.serial_profiles.retain(|p| p.id != id);
+                for c in &mut self.consoles {
+                    if let Console::Serial(t) = c
+                        && t.profile.as_ref().is_some_and(|(pid, _)| *pid == id)
+                    {
+                        t.profile = None;
+                    }
+                }
+                self.save_config();
+            }
             DialogResult::Quit => {
                 self.quit_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             DialogResult::DeleteServer(id) => {
+                // Son mot de passe mémorisé part avec lui, sauf s'il sert à un autre serveur.
+                if let Some(p) = self.config.server(id) {
+                    let secret = SecretId::password(&p.effective_user(), &p.host, p.port);
+                    let shared = self.config.servers.iter().any(|o| {
+                        o.id != id && SecretId::password(&o.effective_user(), &o.host, o.port) == secret
+                    });
+                    if !shared {
+                        self.forget_secrets(vec![secret], None);
+                    }
+                }
                 self.config.servers.retain(|s| s.id != id);
                 if self.selected_server == Some(id) {
                     self.selected_server = None;
@@ -1335,9 +1515,9 @@ impl OxyApp {
             format!("📄 {n} éléments")
         };
         let hint = match self.tabs.iter().find(|t| t.id == payload.tab).and_then(|t| t.direction_from(payload.side)) {
-            Some(Direction::Upload) => "→ envoyer",
-            Some(Direction::Download) => "→ télécharger",
-            Some(Direction::Relay) => "→ copier vers l'autre serveur",
+            Some(Direction::Upload) => "➡ envoyer",
+            Some(Direction::Download) => "➡ télécharger",
+            Some(Direction::Relay) => "➡ copier vers l'autre serveur",
             None => "",
         };
         egui::Area::new(Id::new("drag-overlay"))
@@ -1397,6 +1577,7 @@ impl eframe::App for OxyApp {
         for c in &mut self.consoles {
             flashes.extend(c.poll());
         }
+        flashes.extend(self.secret_results.1.try_iter());
         for (msg, err) in flashes {
             self.set_flash(msg, err);
         }
@@ -1431,6 +1612,16 @@ impl eframe::App for OxyApp {
         // Lu avant de dessiner : un champ validé par Entrée perd le focus pendant
         // l'image, et la même touche ne doit pas déclencher aussi un raccourci.
         self.keyboard_free = !ctx.egui_wants_keyboard_input();
+        // Consommés avant le dessin : un terminal ne les reçoit pas.
+        if self.dialog.is_none() {
+            let (back, next) = ctx.input_mut(|i| {
+                let back = i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab);
+                (back, i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab))
+            });
+            if back || next {
+                self.cycle_tabs(next);
+            }
+        }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
 
@@ -1462,11 +1653,12 @@ impl eframe::App for OxyApp {
 
         egui::Panel::left("servers")
             .resizable(true)
-            .default_size(230.0)
-            .size_range(160.0..=450.0)
-            .show(ui, |ui| self.servers_panel(ui));
+            .default_size(240.0)
+            .size_range(200.0..=450.0)
+            .show(ui, |ui| self.side_panel(ui));
 
-        if self.active_console.is_none() {
+        // Transferts et journal : pour un onglet de fichiers ou la page des tunnels.
+        if self.active_console.is_none() && (self.active.is_some() || self.tunnels_page) {
             egui::Panel::bottom("transfers")
                 .resizable(true)
                 .default_size(170.0)
@@ -1580,7 +1772,11 @@ fn pane_column(
     show_hidden: bool,
     keys_ok: bool,
 ) -> PaneOutput {
-    let (verb, tip, can_transfer) = tab.transfer_ui(side);
+    let (verb, mut tip, can_transfer) = tab.transfer_ui(side);
+    if tab.hidden_side() == Some(side.other()) {
+        let dest = tab.pane(side.other()).view.path.display().to_string();
+        tip.push_str(&format!("\nDestination (volet local masqué) : {dest}"));
+    }
     let active = tab.active_side == side && keys_ok;
     let tab_id = tab.id;
     let slot = tab.pane_mut(side);
@@ -1626,9 +1822,11 @@ fn location_header(
         a.group.cmp(&b.group).then_with(|| fsentry::natural_cmp(&a.display_name(), &b.display_name()))
     });
     let shown = remote.map(|r| r.profile.id);
+    // Moins large dans un volet étroit (place pour le bouton de transfert).
+    let width = (ui.available_width() - 150.0).clamp(90.0, 220.0);
     egui::ComboBox::from_id_salt(("location", tab_id, side == Side::Left))
         .selected_text(RichText::new(current).strong())
-        .width(180.0)
+        .width(width)
         .height(420.0)
         .show_ui(ui, |ui| {
             if ui.selectable_label(remote.is_none(), "💻 Local (cet ordinateur)").clicked() && remote.is_some() {
@@ -1710,6 +1908,84 @@ mod tests {
             });
         });
         out
+    }
+
+    /// Caractères des chaînes d'un fichier source (commentaires exclus).
+    fn string_chars(src: &str) -> Vec<char> {
+        let mut out = Vec::new();
+        let mut chars = src.chars().peekable();
+        let (mut in_str, mut escaped) = (false, false);
+        while let Some(c) = chars.next() {
+            if in_str {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => in_str = false,
+                    _ => out.push(c),
+                }
+            } else if c == '"' {
+                in_str = true;
+            } else if c == '\'' && chars.peek() == Some(&'"') {
+                chars.next(); // '"'
+            } else if c == '/' && chars.peek() == Some(&'/') {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Chaque symbole affiché existe dans les polices d'egui (sinon un
+    /// rectangle vide s'affiche à sa place).
+    #[test]
+    fn every_symbol_has_a_glyph() {
+        // (`Fonts::has_glyph` se trompe pour les symboles de la police qui
+        // fournit aussi le glyphe de remplacement : lecture directe des polices.)
+        let defs = egui::FontDefinitions::default();
+        let faces: Vec<ttf_parser::Face> = defs.families[&egui::FontFamily::Proportional]
+            .iter()
+            .map(|name| &defs.font_data[name])
+            .map(|d| ttf_parser::Face::parse(&d.font, d.index).expect("police"))
+            .collect();
+        let sources = [
+            include_str!("mod.rs"),
+            include_str!("dialogs.rs"),
+            include_str!("home.rs"),
+            include_str!("pane.rs"),
+            include_str!("serial_tab.rs"),
+            include_str!("sidebar.rs"),
+            include_str!("split.rs"),
+            include_str!("tab.rs"),
+            include_str!("term_tab.rs"),
+            include_str!("terminal.rs"),
+            include_str!("tunnels.rs"),
+            // Textes venus du reste du programme (états, erreurs, résumés).
+            include_str!("../config.rs"),
+            include_str!("../edit.rs"),
+            include_str!("../fsentry.rs"),
+            include_str!("../knownhosts.rs"),
+            include_str!("../prompt.rs"),
+            include_str!("../secrets.rs"),
+            include_str!("../serial.rs"),
+            include_str!("../session.rs"),
+            include_str!("../shell.rs"),
+            include_str!("../ssh.rs"),
+            include_str!("../sys.rs"),
+            include_str!("../transfer.rs"),
+            include_str!("../tunnel.rs"),
+        ];
+        let mut missing = std::collections::BTreeSet::new();
+        for src in sources {
+            for c in string_chars(src) {
+                if c > '\u{ff}' && !faces.iter().any(|f| f.glyph_index(c).is_some()) {
+                    missing.insert(c);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "symboles sans glyphe : {missing:?}");
     }
 
     #[test]

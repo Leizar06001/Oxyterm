@@ -211,6 +211,17 @@ pub struct Settings {
     pub editor: String,
     /// Derniers réglages de port série utilisés.
     pub serial: crate::serial::SerialSettings,
+    /// Place du terminal dans un onglet de fichiers.
+    pub terminal_position: TermPosition,
+}
+
+/// Place du terminal à côté des volets de fichiers.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TermPosition {
+    #[default]
+    Right,
+    Bottom,
 }
 
 impl Default for Settings {
@@ -222,6 +233,7 @@ impl Default for Settings {
             connect_timeout_secs: 15,
             editor: String::new(),
             serial: crate::serial::SerialSettings::default(),
+            terminal_position: TermPosition::default(),
         }
     }
 }
@@ -234,6 +246,52 @@ impl Settings {
     }
 }
 
+/// Configuration de port série enregistrée.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SerialProfile {
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(default)]
+    pub settings: crate::serial::SerialSettings,
+}
+
+impl SerialProfile {
+    /// Résumé pour les infobulles : `/dev/ttyUSB0 — 115200 8N1`.
+    pub fn summary(&self) -> String {
+        format!("{} — {}", self.settings.port, self.settings.format())
+    }
+}
+
+/// Type d'une session récente.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentKind {
+    /// Fichiers d'un serveur (SFTP).
+    Files,
+    /// Fichiers d'un serveur avec le terminal à côté.
+    FilesTerminal,
+    /// Terminal SSH.
+    Terminal,
+    /// Terminal de cette machine.
+    Local,
+    /// Configuration série enregistrée.
+    Serial,
+}
+
+/// Session ouverte récemment (proposée sur la page d'accueil).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Recent {
+    pub kind: RecentKind,
+    /// Serveur ou configuration série, selon `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+}
+
+/// Nombre de sessions récentes gardées.
+pub const MAX_RECENT: usize = 8;
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Config {
     #[serde(default)]
@@ -242,6 +300,10 @@ pub struct Config {
     pub servers: Vec<ServerProfile>,
     #[serde(default, rename = "tunnel")]
     pub tunnels: Vec<crate::tunnel::TunnelSpec>,
+    #[serde(default, rename = "serial_profile")]
+    pub serial_profiles: Vec<SerialProfile>,
+    #[serde(default, rename = "recent")]
+    pub recent: Vec<Recent>,
 }
 
 impl Config {
@@ -315,6 +377,33 @@ impl Config {
 
     pub fn server(&self, id: u64) -> Option<&ServerProfile> {
         self.servers.iter().find(|s| s.id == id)
+    }
+
+    pub fn next_serial_id(&self) -> u64 {
+        self.serial_profiles.iter().map(|p| p.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn serial_profile(&self, id: u64) -> Option<&SerialProfile> {
+        self.serial_profiles.iter().find(|p| p.id == id)
+    }
+
+    /// La session récente vise-t-elle encore quelque chose d'existant ?
+    pub fn recent_valid(&self, r: &Recent) -> bool {
+        match (r.kind, r.id) {
+            (RecentKind::Local, _) => true,
+            (RecentKind::Serial, Some(id)) => self.serial_profile(id).is_some(),
+            (_, Some(id)) => self.server(id).is_some(),
+            (_, None) => false,
+        }
+    }
+
+    /// Place une session en tête des récentes (sans doublon). Les entrées
+    /// qui ne visent plus rien sont retirées.
+    pub fn push_recent(&mut self, r: Recent) {
+        self.recent.retain(|o| *o != r);
+        self.recent.insert(0, r);
+        let recent = std::mem::take(&mut self.recent);
+        self.recent = recent.into_iter().filter(|o| self.recent_valid(o)).take(MAX_RECENT).collect();
     }
 
     /// Ajoute les hôtes de `~/.ssh/config` absents de la liste. Renvoie le nombre ajouté.
@@ -426,6 +515,37 @@ mod tests {
         let text = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.servers, vec![p]);
+    }
+
+    #[test]
+    fn serial_profiles_and_recent_roundtrip() {
+        let mut c = Config::default();
+        let mut p = ServerProfile::new(1);
+        p.host = "h".into();
+        c.servers.push(p);
+        c.serial_profiles.push(SerialProfile {
+            id: 3,
+            name: "ESP32".into(),
+            group: String::new(),
+            settings: crate::serial::SerialSettings { port: "/dev/ttyUSB0".into(), baud: 921_600, ..Default::default() },
+        });
+        c.push_recent(Recent { kind: RecentKind::Serial, id: Some(3) });
+        c.push_recent(Recent { kind: RecentKind::Files, id: Some(1) });
+        c.push_recent(Recent { kind: RecentKind::Local, id: None });
+        c.push_recent(Recent { kind: RecentKind::Files, id: Some(1) });
+        // Plus de serveur 9 : l'entrée disparaît.
+        c.push_recent(Recent { kind: RecentKind::Terminal, id: Some(9) });
+        let kinds: Vec<RecentKind> = c.recent.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [RecentKind::Files, RecentKind::Local, RecentKind::Serial]);
+
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.serial_profiles, c.serial_profiles);
+        assert_eq!(back.recent, c.recent);
+        assert_eq!(back.next_serial_id(), 4);
+        // Une ancienne configuration (sans ces sections) se charge toujours.
+        let old: Config = toml::from_str("[settings]\nshow_hidden = true\n").unwrap();
+        assert!(old.serial_profiles.is_empty() && old.recent.is_empty());
     }
 
     #[test]

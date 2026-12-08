@@ -30,12 +30,18 @@ hmac = "0.12"
 sha1 = "0.10"
 serialport = { version = "4.10", default-features = false }
 alacritty_terminal = "0.26"
+# Trousseau du système (Secret Service, Trousseau macOS, Gestionnaire d'identification Windows).
+keyring = "4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+# Vérifie que les symboles de l'interface existent dans les polices d'egui.
+ttf-parser = "0.25"
 
 [profile.release]
 lto = "thin"

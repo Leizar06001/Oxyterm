@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, Id, Key, RichText, TextEdit, Ui};
 
-use crate::config::{AuthMethod, ServerProfile, Settings, local_username};
+use crate::config::{AuthMethod, SerialProfile, ServerProfile, Settings, local_username};
 use crate::fsentry::{self, FileEntry};
 use crate::prompt::{ConflictChoice, HostKeyDecision, PromptKind, PromptReply};
+use crate::serial::{self, BAUD_RATES, LineEnding, PortInfo};
 use crate::tunnel::{TunnelKind, TunnelSpec};
 
 use super::pane::Side;
@@ -187,6 +188,136 @@ fn tunnel_form(ui: &mut Ui, f: &mut TunnelForm) -> DialogResult {
     r
 }
 
+/// Formulaire d'une configuration de port série.
+pub struct SerialForm {
+    pub profile: SerialProfile,
+    pub is_new: bool,
+    pub ports: Vec<PortInfo>,
+    pub baud: String,
+    /// Onglet série d'où vient la demande (relié à la configuration enregistrée).
+    pub tab: Option<u64>,
+    pub error: Option<String>,
+}
+
+impl SerialForm {
+    pub fn new(profile: SerialProfile, is_new: bool, tab: Option<u64>) -> Self {
+        Self {
+            baud: profile.settings.baud.to_string(),
+            profile,
+            is_new,
+            ports: serial::list_ports(),
+            tab,
+            error: None,
+        }
+    }
+
+    fn validated(&self) -> Result<SerialProfile, &'static str> {
+        let mut p = self.profile.clone();
+        p.name = p.name.trim().to_string();
+        p.group = p.group.trim().to_string();
+        p.settings.port = p.settings.port.trim().to_string();
+        if p.name.is_empty() {
+            return Err("Donnez un nom à la configuration.");
+        }
+        if p.settings.port.is_empty() {
+            return Err("Choisissez le port (ou saisissez son chemin).");
+        }
+        p.settings.baud = match self.baud.trim().parse::<u32>() {
+            Ok(b) if (50..=20_000_000).contains(&b) => b,
+            _ => return Err("Vitesse : nombre de bauds entre 50 et 20 000 000."),
+        };
+        Ok(p)
+    }
+}
+
+fn serial_form(ui: &mut Ui, f: &mut SerialForm) -> DialogResult {
+    ui.heading(if f.is_new { "Nouvelle configuration série" } else { "Modifier la configuration série" });
+    ui.add_space(8.0);
+    let s = &mut f.profile.settings;
+    egui::Grid::new("serial-form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        ui.label("Nom *");
+        ui.add(TextEdit::singleline(&mut f.profile.name).hint_text("ex. ESP32 atelier").desired_width(300.0));
+        ui.end_row();
+
+        ui.label("Groupe");
+        ui.add(TextEdit::singleline(&mut f.profile.group).hint_text("facultatif").desired_width(300.0));
+        ui.end_row();
+
+        ui.label("Port *");
+        ui.horizontal(|ui| {
+            let shown = f.ports.iter().find(|p| p.path == s.port).map(|p| p.label.clone()).unwrap_or_else(|| s.port.clone());
+            egui::ComboBox::from_id_salt("serial-form-port")
+                .selected_text(if shown.is_empty() { "— choisir —".to_string() } else { shown })
+                .width(250.0)
+                .show_ui(ui, |ui| {
+                    if f.ports.is_empty() {
+                        ui.weak("Aucun port détecté");
+                    }
+                    for p in &f.ports {
+                        ui.selectable_value(&mut s.port, p.path.clone(), &p.label);
+                    }
+                });
+            if ui.button("🔄").on_hover_text("Actualiser la liste des ports").clicked() {
+                f.ports = serial::list_ports();
+            }
+        });
+        ui.end_row();
+        ui.label("");
+        ui.add(TextEdit::singleline(&mut s.port).hint_text(if cfg!(windows) { "COM3" } else { "/dev/ttyUSB0" }).desired_width(300.0))
+            .on_hover_text("Chemin du port : gardé même si l'appareil est débranché");
+        ui.end_row();
+
+        ui.label("Vitesse (bauds)");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("serial-form-baud").selected_text(f.baud.clone()).width(100.0).show_ui(ui, |ui| {
+                for b in BAUD_RATES {
+                    ui.selectable_value(&mut f.baud, b.to_string(), b.to_string());
+                }
+            });
+            ui.add(TextEdit::singleline(&mut f.baud).desired_width(90.0)).on_hover_text("Autre vitesse");
+        });
+        ui.end_row();
+
+        ui.label("Format");
+        ui.vertical(|ui| super::serial_tab::format_ui(ui, s));
+        ui.end_row();
+
+        ui.label("Touche Entrée");
+        ui.horizontal(|ui| {
+            for e in LineEnding::ALL {
+                ui.radio_value(&mut s.enter, e, e.label());
+            }
+        });
+        ui.end_row();
+
+        ui.label("Affichage");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut s.local_echo, "Écho local");
+            ui.checkbox(&mut s.timestamps, "Horodatage");
+        });
+        ui.end_row();
+    });
+    if let Some(err) = &f.error {
+        ui.colored_label(ui.visuals().error_fg_color, err);
+    }
+    ui.add_space(8.0);
+    let mut r = DialogResult::Keep;
+    ui.horizontal(|ui| {
+        let save = ui.button("💾 Enregistrer").clicked();
+        let open = f.tab.is_none() && ui.button("🔌 Enregistrer et ouvrir").clicked();
+        if ui.button("Annuler").clicked() {
+            r = DialogResult::Close;
+        }
+        if save || open {
+            match f.validated() {
+                Ok(profile) => r = DialogResult::SaveSerial { profile, open, tab: f.tab },
+                Err(e) => f.error = Some(e.into()),
+            }
+        }
+    });
+    r
+}
+
 /// Formulaire des préférences.
 pub struct PrefsForm {
     pub editor: String,
@@ -212,6 +343,8 @@ pub enum Dialog {
     ConfirmQuit { transfers: usize },
     Tunnel(Box<TunnelForm>),
     DeleteTunnel { id: u64, name: String },
+    Serial(Box<SerialForm>),
+    DeleteSerial { id: u64, name: String },
     About,
 }
 
@@ -227,6 +360,8 @@ pub enum DialogResult {
     Chmod { tab: u64, side: Side, path: PathBuf, mode: u32 },
     SaveTunnel { spec: TunnelSpec, start: bool },
     DeleteTunnel(u64),
+    SaveSerial { profile: SerialProfile, open: bool, tab: Option<u64> },
+    DeleteSerial(u64),
     Quit,
 }
 
@@ -408,6 +543,23 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 r
             }
             Dialog::Tunnel(form) => tunnel_form(ui, form),
+            Dialog::Serial(form) => serial_form(ui, form),
+            Dialog::DeleteSerial { id, name } => {
+                ui.heading("Supprimer la configuration série");
+                ui.add_space(6.0);
+                ui.label(format!("Supprimer « {name} » de la liste ? Les onglets ouverts restent ouverts."));
+                ui.add_space(10.0);
+                let mut r = DialogResult::Keep;
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("🗑 Supprimer").color(ui.visuals().error_fg_color)).clicked() {
+                        r = DialogResult::DeleteSerial(*id);
+                    }
+                    if ui.button("Annuler").clicked() {
+                        r = DialogResult::Close;
+                    }
+                });
+                r
+            }
             Dialog::DeleteTunnel { id, name } => {
                 ui.heading("Supprimer le tunnel");
                 ui.add_space(6.0);
@@ -498,7 +650,7 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
     });
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Les mots de passe et phrases de passe ne sont jamais enregistrés : ils sont demandés à la connexion.")
+        RichText::new("Les mots de passe ne sont jamais écrits dans la configuration. Pour ne plus les taper, cochez « Mémoriser » à la connexion : ils vont dans le trousseau du système.")
             .small()
             .weak(),
     );
@@ -620,6 +772,13 @@ pub fn show_prompt(ctx: &egui::Context, tab: &mut SessionTab) -> Option<PromptRe
     prompt_modal(ctx, Id::new(("oxyterm-prompt", tab.id)), &title, &kind, &mut tab.prompt_inputs, &mut tab.prompt_fresh)
 }
 
+fn remember_checkbox(ui: &mut Ui, remember: &mut bool) {
+    ui.checkbox(remember, "Mémoriser dans le trousseau du système").on_hover_text(
+        "Enregistré par le système (GNOME Keyring, KWallet, Trousseau macOS, Gestionnaire \
+         d'identification Windows), jamais dans le fichier de configuration. Il ne sera plus demandé.",
+    );
+}
+
 /// Fenêtre d'une question (mot de passe, clé d'hôte, conflit…). `title`
 /// indique qui la pose ; `fresh` donne le focus au premier champ.
 pub fn prompt_modal(
@@ -639,13 +798,19 @@ pub fn prompt_modal(
         *inputs = vec![String::new(); n_inputs];
     }
     let fresh = std::mem::take(fresh);
+    // Case « Mémoriser » : décochée à chaque nouvelle question.
+    let remember_id = id.with("remember");
+    let mut remember = !fresh && ctx.data(|d| d.get_temp::<bool>(remember_id)).unwrap_or(false);
+    let reply_text = |values: Vec<String>, remember: bool| {
+        if remember { PromptReply::TextRemember(values) } else { PromptReply::Text(values) }
+    };
 
     let modal = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_min_width(420.0);
         ui.set_max_width(600.0);
         ui.label(RichText::new(title).weak());
         match kind {
-            PromptKind::Secret { title, message } => {
+            PromptKind::Secret { title, message, can_remember } => {
                 ui.heading(format!("🔑 {title}"));
                 ui.add_space(4.0);
                 ui.label(message);
@@ -653,11 +818,14 @@ pub fn prompt_modal(
                 if fresh {
                     resp.request_focus();
                 }
+                if *can_remember {
+                    remember_checkbox(ui, &mut remember);
+                }
                 ui.add_space(8.0);
                 let mut r = None;
                 ui.horizontal(|ui| {
                     if ui.button("Valider").clicked() || enter_pressed(&resp, ui) {
-                        r = Some(PromptReply::Text(vec![std::mem::take(&mut inputs[0])]));
+                        r = Some(reply_text(vec![std::mem::take(&mut inputs[0])], remember));
                     }
                     if ui.button("Annuler").clicked() {
                         r = Some(PromptReply::Cancel);
@@ -665,7 +833,7 @@ pub fn prompt_modal(
                 });
                 r
             }
-            PromptKind::KeyboardInteractive { title, instructions, prompts } => {
+            PromptKind::KeyboardInteractive { title, instructions, prompts, can_remember } => {
                 ui.heading(format!("🔑 {title}"));
                 if !instructions.trim().is_empty() {
                     ui.label(instructions.trim());
@@ -682,11 +850,14 @@ pub fn prompt_modal(
                         submit = true;
                     }
                 }
+                if *can_remember {
+                    remember_checkbox(ui, &mut remember);
+                }
                 ui.add_space(8.0);
                 let mut r = None;
                 ui.horizontal(|ui| {
                     if ui.button("Valider").clicked() || submit {
-                        r = Some(PromptReply::Text(std::mem::take(inputs)));
+                        r = Some(reply_text(std::mem::take(inputs), remember));
                     }
                     if ui.button("Annuler").clicked() {
                         r = Some(PromptReply::Cancel);
@@ -792,5 +963,6 @@ pub fn prompt_modal(
             }
         }
     });
+    ctx.data_mut(|d| d.insert_temp(remember_id, remember));
     modal.inner
 }

@@ -130,6 +130,11 @@ impl Terminal {
         self.replies.lock().title.clone().filter(|t| !t.trim().is_empty())
     }
 
+    /// Un programme plein écran (`vim`, `less`…) est-il affiché ?
+    pub fn alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     /// Donne le focus clavier au terminal au prochain affichage.
     pub fn grab_focus(&mut self) {
         self.focus_next = true;
@@ -177,6 +182,13 @@ impl Terminal {
         let id = resp.id;
         if resp.clicked() || resp.drag_started() || std::mem::take(&mut self.focus_next) {
             resp.request_focus();
+        }
+        // Un clic ailleurs rend le clavier au reste de la fenêtre (sinon une
+        // touche destinée à la liste des fichiers partirait vers le shell).
+        let clicked_outside =
+            ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)));
+        if clicked_outside && resp.has_focus() {
+            resp.surrender_focus();
         }
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -702,6 +714,38 @@ mod tests {
             got.extend(typed(&ctx, &mut t, shell, none, ev));
         }
         assert!(!got.is_empty() && got.chunks(3).all(|c| c == b"\x1b[A"), "{got:?}");
+    }
+
+    #[test]
+    fn click_outside_releases_keyboard() {
+        let ctx = egui::Context::default();
+        let mut t = Terminal::new();
+        t.grab_focus();
+        let keys = KeyOpts { enter: b"\r", ctrl_v_pastes: false };
+        let run = |t: &mut Terminal, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            // Le terminal n'occupe que la moitié droite de la fenêtre.
+            let _ = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_space(Vec2::new(400.0, 500.0));
+                    out = t.show(ui, keys);
+                });
+            });
+            out
+        };
+        assert!(run(&mut t, vec![]).is_empty());
+        assert_eq!(run(&mut t, vec![Event::Text("a".into())]), b"a");
+        let p = Pos2::new(100.0, 100.0);
+        let click = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        run(&mut t, vec![Event::PointerMoved(p), click(true)]);
+        run(&mut t, vec![click(false)]);
+        assert!(run(&mut t, vec![Event::Text("b".into())]).is_empty(), "clavier rendu après un clic ailleurs");
+        assert!(!ctx.egui_wants_keyboard_input());
     }
 
     #[test]

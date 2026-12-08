@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
-use eframe::egui::{Align, Color32, Layout, RichText, Ui};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Ui};
 
-use crate::config::{ServerProfile, Settings, home_dir};
+use crate::config::{ServerProfile, Settings, TermPosition, home_dir};
 use crate::prompt::PromptRequest;
 use crate::session::Notify;
 use crate::shell::{self, ShellEvent, ShellHandle};
@@ -63,16 +63,55 @@ pub struct TermOutput {
     pub flash: Option<(String, bool)>,
     /// Ouvrir les fichiers de ce serveur dans un onglet SFTP.
     pub open_files: Option<ServerProfile>,
+    /// Une nouvelle session a été lancée (les questions de l'ancienne sont caduques).
+    pub restarted: bool,
+    pub embed: Vec<EmbedAction>,
+}
+
+/// Terminal affiché dans un onglet de fichiers, à côté des volets.
+pub struct EmbedOpts<'a> {
+    /// Cibles possibles : (identifiant, libellé) ; l'identifiant est celui
+    /// du volet dont le serveur est utilisé, `None` pour cet ordinateur.
+    pub targets: &'a [(Option<u64>, String)],
+    pub current: Option<u64>,
+    /// Dossier du volet correspondant, pour le bouton « cd ».
+    pub cd_dir: Option<String>,
+    pub position: TermPosition,
+}
+
+pub enum EmbedAction {
+    Retarget(Option<u64>),
+    TogglePosition,
+    Close,
+}
+
+/// Chemin entre apostrophes pour un shell POSIX.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 impl TermTab {
     pub fn new(id: u64, target: TermTarget, settings: &Settings, notify: Notify) -> Self {
+        let timeout = Duration::from_secs(settings.connect_timeout_secs.max(1));
+        Self::with_auth(id, target, settings.known_hosts_path(), timeout, Arc::new(AuthCache::default()), notify)
+    }
+
+    /// Avec les identifiants d'un volet : mot de passe et clé d'hôte déjà
+    /// validés ne sont pas redemandés.
+    pub fn with_auth(
+        id: u64,
+        target: TermTarget,
+        known_hosts: PathBuf,
+        connect_timeout: Duration,
+        auth: Arc<AuthCache>,
+        notify: Notify,
+    ) -> Self {
         let mut tab = Self {
             id,
             target,
-            known_hosts: settings.known_hosts_path(),
-            connect_timeout: Duration::from_secs(settings.connect_timeout_secs.max(1)),
-            auth: Arc::new(AuthCache::default()),
+            known_hosts,
+            connect_timeout,
+            auth,
             handle: None,
             state: TermState::Ended(None),
             term: Terminal::new(),
@@ -117,6 +156,28 @@ impl TermTab {
         };
         self.handle = Some(handle);
         self.term.grab_focus();
+    }
+
+    /// Ferme la session (l'onglet reste, « Relancer » en ouvre une autre).
+    pub fn stop(&mut self) {
+        if self.handle.take().is_some() {
+            self.prompts.clear();
+            self.state = TermState::Ended(None);
+            self.term.feed("\r\n\x1b[33m[session fermée]\x1b[0m\r\n".as_bytes());
+        }
+    }
+
+    /// Tape une commande dans le shell, sauf si un programme plein écran
+    /// l'occupe. Renvoie une erreur à afficher sinon.
+    fn type_command(&mut self, cmd: &str) -> Result<(), String> {
+        let Some(h) = &self.handle else { return Err("Aucune session en cours.".into()) };
+        if self.state != TermState::Running || self.term.alt_screen() {
+            return Err("Le terminal est occupé : quittez d'abord le programme en cours.".into());
+        }
+        // ^U efface ce qui était déjà tapé sur la ligne.
+        h.write(format!("\x15{cmd}\r").as_bytes());
+        self.term.grab_focus();
+        Ok(())
     }
 
     pub fn name(&self) -> String {
@@ -224,18 +285,47 @@ impl TermTab {
         flashes
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> TermOutput {
+    /// Affiche la barre d'outils et le terminal. Dans un onglet de fichiers
+    /// (`embed`), la barre est compacte et propose la cible, `cd`, la place
+    /// du terminal et sa fermeture.
+    pub fn show(&mut self, ui: &mut Ui, embed: Option<EmbedOpts>) -> TermOutput {
         let mut out = TermOutput::default();
+        let compact = embed.is_some();
+        // Libellé complet ou icône seule (barre compacte), avec infobulle.
+        let button = |ui: &mut Ui, icon: &str, text: &str, tip: &str| {
+            let label = if compact { icon.to_string() } else { format!("{icon} {text}") };
+            ui.button(label).on_hover_text(tip).clicked()
+        };
         ui.horizontal(|ui| {
-            status_dot(ui, self.status_color());
-            ui.label(RichText::new(self.name()).strong());
+            status_dot(ui, self.status_color()).on_hover_text(self.tooltip());
+            match &embed {
+                Some(e) if e.targets.len() > 1 => {
+                    let current = e.targets.iter().find(|t| t.0 == e.current).map(|t| t.1.clone()).unwrap_or_default();
+                    egui::ComboBox::from_id_salt(("term-target", self.id))
+                        .selected_text(RichText::new(current).strong())
+                        .show_ui(ui, |ui| {
+                            for (id, label) in e.targets {
+                                if ui.selectable_label(*id == e.current, label).clicked() && *id != e.current {
+                                    out.embed.push(EmbedAction::Retarget(*id));
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Machine sur laquelle le terminal est ouvert");
+                }
+                _ => {
+                    ui.label(RichText::new(self.name()).strong());
+                }
+            }
             match &self.state {
                 TermState::Starting(s) => {
                     ui.spinner();
-                    ui.weak(s);
+                    if !compact {
+                        ui.weak(s);
+                    }
                 }
                 TermState::Running => {
-                    if let Some(t) = self.term.title() {
+                    if !compact && let Some(t) = self.term.title() {
                         ui.weak(t);
                     }
                 }
@@ -243,29 +333,50 @@ impl TermTab {
                     ui.weak("terminé");
                 }
                 TermState::Ended(Some(e)) => {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    ui.colored_label(ui.visuals().error_fg_color, if compact { "erreur" } else { e }).on_hover_text(e);
                 }
             }
             ui.separator();
-            let label = if self.is_running() { "🔄 Relancer" } else { "▶ Relancer" };
-            let tip = if self.is_running() { "Ferme cette session et en ouvre une nouvelle" } else { "Ouvre une nouvelle session" };
-            if ui.button(label).on_hover_text(tip).clicked() {
+            let tip = if self.is_running() { "Relancer : ferme cette session et en ouvre une nouvelle" } else { "Ouvre une nouvelle session" };
+            if button(ui, if self.is_running() { "🔄" } else { "▶" }, "Relancer", tip) {
                 self.term.feed(b"\r\n");
                 self.start();
+                out.restarted = true;
             }
-            if let TermTarget::Ssh(p) = &self.target
+            if let Some(e) = &embed
+                && let Some(dir) = &e.cd_dir
+                && button(ui, "📂", "cd", &format!("Aller dans le dossier du volet : cd {dir}"))
+                && let Err(msg) = self.type_command(&format!("cd {}", sh_quote(dir)))
+            {
+                out.flash = Some((msg, true));
+            }
+            if !compact
+                && let TermTarget::Ssh(p) = &self.target
                 && ui.button("📁 Fichiers").on_hover_text("Ouvre les fichiers de ce serveur dans un nouvel onglet").clicked()
             {
                 out.open_files = Some((**p).clone());
             }
-            if ui.button("📋 Tout copier").on_hover_text("Copie l'historique et l'écran").clicked() {
+            if button(ui, "📋", "Tout copier", "Copie l'historique et l'écran") {
                 ui.ctx().copy_text(self.term.all_text());
                 out.flash = Some(("Contenu du terminal copié".into(), false));
             }
-            if ui.button("🗑 Effacer").clicked() {
+            if button(ui, "🗑", "Effacer", "Efface l'écran et l'historique") {
                 self.term.clear();
+                self.term.grab_focus();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(e) = &embed {
+                    if ui.small_button("🗙").on_hover_text("Fermer le terminal (la session est terminée)").clicked() {
+                        out.embed.push(EmbedAction::Close);
+                    }
+                    let (icon, tip) = match e.position {
+                        TermPosition::Right => ("⬇", "Placer le terminal sous les volets"),
+                        TermPosition::Bottom => ("➡", "Placer le terminal à droite des volets"),
+                    };
+                    if ui.small_button(icon).on_hover_text(tip).clicked() {
+                        out.embed.push(EmbedAction::TogglePosition);
+                    }
+                }
                 let (c, r) = self.term.size();
                 ui.weak(format!("{c}×{r}")).on_hover_text(
                     "Ctrl+C copie la sélection (sinon envoie ^C) · Ctrl+Maj+C copie · Ctrl+Maj+V, Maj+Inser \
@@ -281,6 +392,7 @@ impl TermTab {
         if self.handle.is_none() && matches!(self.state, TermState::Ended(_)) && typed.contains(&b'\r') {
             self.term.feed(b"\r\n");
             self.start();
+            out.restarted = true;
         }
         if let Some(h) = &self.handle {
             h.write(&typed);
@@ -311,7 +423,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| {
-            tab.show(ui);
+            tab.show(ui, None);
         });
         tab.poll();
     }

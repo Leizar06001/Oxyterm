@@ -84,6 +84,8 @@ pub fn start_sshd(dir: &Path) -> Sshd {
 
 /// Comme [`start_sshd`], avec des lignes de configuration en plus.
 pub fn start_sshd_with(dir: &Path, extra: &str) -> Sshd {
+    // Jamais le trousseau réel de l'utilisateur pendant les tests.
+    oxyterm::secrets::use_memory_store();
     fs::create_dir_all(dir).unwrap();
     for f in ["host_key", "host_key.pub", "client_key", "client_key.pub", "client_enc", "client_enc.pub"] {
         let _ = fs::remove_file(dir.join(f));
@@ -147,6 +149,7 @@ impl Prompter for AutoPrompter {
 }
 
 pub fn params(server: &Sshd, key: &str, known_hosts: &Path) -> ConnectParams {
+    oxyterm::secrets::use_memory_store();
     let mut p = ServerProfile::new(1);
     p.host = "127.0.0.1".into();
     p.port = server.port;

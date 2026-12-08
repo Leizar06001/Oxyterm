@@ -105,8 +105,8 @@ impl TunnelSpec {
         let listen = format!("{}:{}", self.listen_host, self.listen_port);
         let dest = format!("{}:{}", self.dest_host, self.dest_port);
         match self.kind {
-            TunnelKind::Local => format!("{listen} → {dest} (via {server})"),
-            TunnelKind::Remote => format!("{server} {listen} → {dest} (cette machine)"),
+            TunnelKind::Local => format!("{listen} ➡ {dest} (via {server})"),
+            TunnelKind::Remote => format!("{server} {listen} ➡ {dest} (cette machine)"),
             TunnelKind::Dynamic => format!("SOCKS sur {listen} (sortie par {server})"),
         }
     }

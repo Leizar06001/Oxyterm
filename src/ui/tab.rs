@@ -19,6 +19,7 @@ use crate::ssh::{AuthCache, ConnectParams};
 use crate::transfer::{Direction, JobState, TransferEnd, TransferItem, TransferManager};
 
 use super::pane::{PaneState, Side};
+use super::term_tab::{TermTab, TermTarget};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConnState {
@@ -119,6 +120,7 @@ impl PaneSlot {
 pub enum PromptOrigin {
     Pane(u64),
     Transfers,
+    Terminal,
 }
 
 pub struct PendingPrompt {
@@ -145,6 +147,20 @@ pub struct SessionTab {
     drop_source: Arc<TransferEnd>,
     /// Fichiers distants ouverts dans un éditeur local.
     pub edits: Vec<EditSession>,
+    /// Terminal affiché à côté des volets.
+    pub term: Option<TermTab>,
+    /// Volet dont le serveur sert au terminal (`None` : cet ordinateur).
+    pub term_end: Option<u64>,
+    pub term_visible: bool,
+    /// Part de la largeur des fichiers donnée au volet gauche.
+    pub split: f32,
+    /// Part de la place donnée aux fichiers quand le terminal est affiché.
+    pub term_split: f32,
+    /// Masquer le volet local quand le terminal est affiché (voir `hidden_side`).
+    pub hide_local: bool,
+    /// Ouvrir le terminal dès qu'un volet distant est connecté (il profite
+    /// alors du mot de passe déjà saisi).
+    pub term_on_connect: bool,
 }
 
 impl SessionTab {
@@ -181,6 +197,13 @@ impl SessionTab {
             connect_timeout: timeout,
             drop_source: TransferEnd::local(),
             edits: Vec::new(),
+            term: None,
+            term_end: None,
+            term_visible: false,
+            split: 0.5,
+            term_split: 0.55,
+            hide_local: false,
+            term_on_connect: false,
         };
         tab.update_live();
         for side in Side::BOTH {
@@ -284,12 +307,141 @@ impl SessionTab {
         for side in Side::BOTH {
             self.connect(side);
         }
+        if let Some(t) = &mut self.term
+            && !t.is_running()
+        {
+            self.drop_prompts(PromptOrigin::Terminal);
+            if let Some(t) = &mut self.term {
+                t.start();
+            }
+        }
     }
 
     pub fn disconnect_all(&mut self) {
         for side in Side::BOTH {
             self.disconnect(side);
         }
+        if let Some(t) = &mut self.term {
+            t.stop();
+        }
+        self.drop_prompts(PromptOrigin::Terminal);
+    }
+
+    // ----- Terminal -----
+
+    /// Machines possibles pour le terminal : les serveurs des volets, puis
+    /// cet ordinateur.
+    pub fn terminal_targets(&self) -> Vec<(Option<u64>, String)> {
+        let mut v: Vec<(Option<u64>, String)> = Vec::new();
+        for p in &self.panes {
+            if let Some(r) = &p.remote
+                && !v.iter().any(|(id, _)| *id == Some(p.end.id))
+            {
+                v.push((Some(p.end.id), format!("🖥 {}", r.profile.display_name())));
+            }
+        }
+        if crate::shell::LOCAL_AVAILABLE {
+            v.push((None, "💻 Cet ordinateur".into()));
+        }
+        v
+    }
+
+    /// Cible par défaut : le serveur du volet actif, sinon celui de l'autre
+    /// volet, sinon cet ordinateur.
+    fn default_terminal_target(&self) -> Option<u64> {
+        [self.active_side, self.active_side.other()]
+            .into_iter()
+            .map(|s| self.pane(s))
+            .find(|p| p.remote.is_some())
+            .map(|p| p.end.id)
+    }
+
+    /// Ouvre le terminal sur une cible (`None` dans `target` : cible par défaut).
+    /// Renvoie une erreur à afficher si aucune cible n'est possible.
+    pub fn open_terminal(&mut self, target: Option<Option<u64>>) -> Result<(), String> {
+        let end_id = target.unwrap_or_else(|| self.default_terminal_target());
+        let (target, auth) = match end_id {
+            Some(id) => {
+                let slot = self.panes.iter().find(|p| p.end.id == id).ok_or("Ce volet n'existe plus.")?;
+                let (Some(r), Some(remote)) = (&slot.remote, &slot.end.remote) else {
+                    return Err("Ce volet n'affiche pas de serveur.".into());
+                };
+                (TermTarget::Ssh(Box::new(r.profile.clone())), remote.auth.clone())
+            }
+            None if crate::shell::LOCAL_AVAILABLE => (TermTarget::Local, Arc::new(AuthCache::default())),
+            None => return Err("Le terminal local n'est pas encore disponible sur ce système.".into()),
+        };
+        self.drop_prompts(PromptOrigin::Terminal);
+        self.term = Some(TermTab::with_auth(
+            self.id,
+            target,
+            self.known_hosts.clone(),
+            self.connect_timeout,
+            auth,
+            self.notify.clone(),
+        ));
+        self.term_end = end_id;
+        self.show_terminal();
+        Ok(())
+    }
+
+    /// Rend le terminal visible ; les deux volets reprennent des largeurs égales.
+    fn show_terminal(&mut self) {
+        self.term_visible = true;
+        self.split = 0.5;
+        if let Some(t) = &mut self.term {
+            t.focus();
+        }
+    }
+
+    /// Le volet local peut être masqué : terminal affiché, un volet local et
+    /// un volet distant.
+    pub fn can_hide_local(&self) -> bool {
+        self.term_visible && self.panes.iter().filter(|p| p.is_local()).count() == 1
+    }
+
+    /// Volet masqué (le volet local, si demandé et possible).
+    pub fn hidden_side(&self) -> Option<Side> {
+        if !self.hide_local || !self.can_hide_local() {
+            return None;
+        }
+        Side::BOTH.into_iter().find(|s| self.pane(*s).is_local())
+    }
+
+    /// Affiche ou masque le terminal (la session continue, masquée).
+    pub fn toggle_terminal(&mut self) -> Result<(), String> {
+        if self.term.is_some() {
+            if self.term_visible {
+                self.term_visible = false;
+            } else {
+                self.show_terminal();
+            }
+            Ok(())
+        } else {
+            self.open_terminal(None)
+        }
+    }
+
+    pub fn close_terminal(&mut self) {
+        self.term = None;
+        self.term_end = None;
+        self.term_visible = false;
+        self.drop_prompts(PromptOrigin::Terminal);
+    }
+
+    /// Dossier affiché du côté du terminal, pour y aller par `cd`.
+    pub fn terminal_dir(&self) -> Option<String> {
+        let slot = match self.term_end {
+            Some(id) => self.panes.iter().find(|p| p.end.id == id)?,
+            // Terminal local : le volet local actif, sinon l'autre.
+            None => [self.active_side, self.active_side.other()].into_iter().map(|s| self.pane(s)).find(|p| p.is_local())?,
+        };
+        (slot.is_ready() && !slot.view.path.as_os_str().is_empty()).then(|| slot.view.path.to_string_lossy().into_owned())
+    }
+
+    /// Une nouvelle session de terminal a été lancée depuis sa barre d'outils.
+    pub fn terminal_restarted(&mut self) {
+        self.drop_prompts(PromptOrigin::Terminal);
     }
 
     /// Change ce qu'affiche un volet : cet ordinateur (`None`) ou un serveur.
@@ -309,6 +461,20 @@ impl SessionTab {
             self.connect(side);
         }
         self.active_side = side;
+    }
+
+    /// Échange les deux volets : chacun garde sa connexion, son dossier et
+    /// sa sélection.
+    pub fn swap_panes(&mut self) {
+        self.panes.swap(0, 1);
+        for side in Side::BOTH {
+            self.panes[side.idx()].view.side = side;
+        }
+        self.active_side = self.active_side.other();
+        // Chaque volet garde sa largeur.
+        self.split = 1.0 - self.split;
+        let msg = format!("Volets inversés : {} | {}", self.panes[0].label(), self.panes[1].label());
+        self.log(LogLevel::Info, msg);
     }
 
     /// Abandonne les questions d'une origine (leur thread reçoit « Annuler »).
@@ -343,6 +509,21 @@ impl SessionTab {
     /// afficher dans la barre d'état (texte, erreur ?) s'il y a lieu.
     pub fn poll(&mut self) -> Option<(String, bool)> {
         let mut flash = None;
+        if let Some(t) = &mut self.term {
+            if let Some(f) = t.poll().pop() {
+                flash = Some(f);
+            }
+            // Les questions du terminal passent par la file de l'onglet.
+            let label = format!("Terminal — {}", t.name());
+            let moved: Vec<_> = t.prompts.drain(..).collect();
+            for req in moved {
+                if self.prompts.is_empty() {
+                    self.prompt_inputs.clear();
+                    self.prompt_fresh = true;
+                }
+                self.prompts.push_back(PendingPrompt { origin: PromptOrigin::Terminal, label: label.clone(), req });
+            }
+        }
         let mut events: Vec<(Option<Side>, SessionEvent)> = Vec::new();
         for side in Side::BOTH {
             if let Some(RemoteSide { session: Some(s), .. }) = &self.pane(side).remote {
@@ -395,6 +576,12 @@ impl SessionTab {
                 };
                 self.log(LogLevel::Ok, msg);
                 self.navigate_remote(side, target);
+                if std::mem::take(&mut self.term_on_connect) && self.term.is_none() {
+                    let id = self.pane(side).end.id;
+                    if let Err(e) = self.open_terminal(Some(Some(id))) {
+                        return Some((e, true));
+                    }
+                }
             }
             (Some(side), SessionEvent::Listing { path, entries }) => {
                 self.pane_mut(side).view.set_listing(path, entries);
@@ -593,7 +780,7 @@ impl SessionTab {
         if let Err(e) = std::fs::rename(&from, &to) {
             return Some(format!("Renommage : {e}"));
         }
-        self.log(LogLevel::Ok, format!("Renommé : {} → {}", from.display(), to.display()));
+        self.log(LogLevel::Ok, format!("Renommé : {} ➡ {}", from.display(), to.display()));
         self.refresh_same_place(side);
         None
     }
@@ -753,7 +940,7 @@ impl SessionTab {
                     Ok(()) => logs.push((LogLevel::Ok, format!("{name} ouvert dans l'éditeur (copie : {})", e.local_path.display()))),
                     Err(err) => {
                         logs.push((LogLevel::Error, err.clone()));
-                        flashes.push((format!("{err}. Réglez l'éditeur dans Fichier → Préférences."), true));
+                        flashes.push((format!("{err}. Réglez l'éditeur dans Fichier > Préférences."), true));
                     }
                 },
                 EditEvent::Uploaded => {
@@ -839,4 +1026,66 @@ pub fn normalize_remote(p: &Path) -> PathBuf {
         }
     }
     if p.is_absolute() { out } else { p.to_path_buf() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_keeps_each_pane_whole() {
+        let base = std::env::temp_dir().join(format!("oxyterm-swap-{}", std::process::id()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut tab = SessionTab::new(1, None, None, &Settings::default(), Arc::new(|| {}));
+        tab.navigate_local(Side::Left, a.clone());
+        tab.navigate_local(Side::Right, b.clone());
+        tab.active_side = Side::Left;
+        let ids = [tab.panes[0].end.id, tab.panes[1].end.id];
+
+        tab.swap_panes();
+        assert_eq!(tab.pane(Side::Left).view.path, b);
+        assert_eq!(tab.pane(Side::Right).view.path, a);
+        assert_eq!(tab.pane(Side::Left).view.side, Side::Left);
+        assert_eq!(tab.pane(Side::Right).view.side, Side::Right);
+        assert_eq!([tab.panes[0].end.id, tab.panes[1].end.id], [ids[1], ids[0]]);
+        assert_eq!(tab.active_side, Side::Right, "le volet actif suit son contenu");
+
+        tab.swap_panes();
+        assert_eq!(tab.pane(Side::Left).view.path, a);
+
+        // Terminal : sans serveur, seule cette machine est proposée, et `cd`
+        // vise le volet local actif. (Aucun shell n'est lancé ici.)
+        assert_eq!(tab.default_terminal_target(), None);
+        assert_eq!(tab.terminal_targets().iter().map(|t| t.0).collect::<Vec<_>>(), [None][..usize::from(cfg!(unix))]);
+        tab.active_side = Side::Right;
+        assert_eq!(tab.terminal_dir().as_deref(), b.to_str());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_pane_hides_only_beside_a_terminal_and_a_server() {
+        // Serveur injoignable (port 1) : la connexion échoue aussitôt, sans
+        // toucher au known_hosts de l'utilisateur.
+        let settings = Settings { known_hosts: Some(std::env::temp_dir().join("oxyterm-none-known_hosts")), ..Settings::default() };
+        let mut server = ServerProfile::new(7);
+        server.host = "127.0.0.1".into();
+        server.port = 1;
+        let mut tab = SessionTab::new(1, None, Some(server.clone()), &settings, Arc::new(|| {}));
+        tab.hide_local = true;
+        assert_eq!(tab.hidden_side(), None, "sans terminal, les deux volets restent");
+        tab.term_visible = true;
+        assert_eq!(tab.hidden_side(), Some(Side::Left));
+        tab.split = 0.3;
+        tab.swap_panes();
+        assert_eq!(tab.hidden_side(), Some(Side::Right), "le volet local reste masqué après inversion");
+        assert!((tab.split - 0.7).abs() < 1e-6, "chaque volet garde sa largeur");
+        // Deux volets locaux : rien à masquer.
+        tab.set_location(Side::Left, None);
+        assert_eq!(tab.hidden_side(), None);
+        tab.set_location(Side::Left, Some(server));
+        tab.set_location(Side::Right, None);
+        assert_eq!(tab.hidden_side(), Some(Side::Right));
+    }
 }
