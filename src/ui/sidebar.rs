@@ -44,7 +44,12 @@ impl OxyApp {
         ui.horizontal(|ui| {
             // Boutons de droite d'abord : ils restent visibles dans une liste étroite.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("«").on_hover_text("Replier la liste (Affichage > Liste de gauche)").clicked() {
+                let big = egui::vec2(30.0, 26.0);
+                if ui
+                    .add(egui::Button::new(RichText::new("«").size(18.0)).min_size(big))
+                    .on_hover_text("Replier la liste (Affichage > Liste de gauche)")
+                    .clicked()
+                {
                     self.sidebar_open = false;
                 }
                 let pinned = self.config.settings.sidebar_pinned;
@@ -53,16 +58,21 @@ impl OxyApp {
                 } else {
                     "Se replie à l'ouverture d'un onglet. Cliquer pour la fixer."
                 };
-                if ui.selectable_label(pinned, "📌").on_hover_text(tip).clicked() {
+                if ui.add(egui::Button::selectable(pinned, RichText::new("📌").size(15.0)).min_size(big)).on_hover_text(tip).clicked() {
                     self.config.settings.sidebar_pinned = !pinned;
                     self.save_config();
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    // Liste étroite : les icônes seules (nom dans l'infobulle), pour
+                    // ne pas passer sous les boutons de droite.
+                    let narrow = ui.available_width() < 205.0;
                     let n = self.tunnels.running_count();
-                    let tunnels = if n > 0 { format!("🔀 Tunnels ({n})") } else { "🔀 Tunnels".into() };
+                    let count = if n > 0 { format!(" ({n})") } else { String::new() };
+                    let label = |icon: &str, text: &str| if narrow { format!("{icon}{count}") } else { format!("{icon} {text}") };
+                    let tunnels = if narrow { format!("🔀{count}") } else { format!("🔀 Tunnels{count}") };
                     for (tab, label, tip) in [
-                        (SideTab::Ssh, "🖧 SSH".to_string(), "Serveurs SSH : fichiers (SFTP) et terminal"),
-                        (SideTab::Serial, "🔌 Série".to_string(), "Ports série : configurations enregistrées et ports détectés"),
+                        (SideTab::Ssh, label("🖧", "SSH").replace(&count, ""), "Serveurs SSH : fichiers (SFTP) et terminal"),
+                        (SideTab::Serial, label("🔌", "Série").replace(&count, ""), "Ports série : configurations enregistrées et ports détectés"),
                         (SideTab::Tunnels, tunnels, "Tunnels SSH : redirections de ports et proxy SOCKS"),
                     ] {
                         if ui.selectable_label(self.side_tab == tab, label).on_hover_text(tip).clicked() {
@@ -88,7 +98,8 @@ impl OxyApp {
         let mut select = None;
         ui.vertical_centered(|ui| {
             ui.add_space(2.0);
-            if ui.button("»").on_hover_text("Déplier la liste de gauche").clicked() {
+            let big = egui::vec2(30.0, 28.0);
+            if ui.add(egui::Button::new(egui::RichText::new("»").size(18.0)).min_size(big)).on_hover_text("Déplier la liste de gauche").clicked() {
                 select = Some(self.side_tab);
             }
             ui.add_space(6.0);
@@ -99,7 +110,7 @@ impl OxyApp {
                 (SideTab::Serial, "🔌", "Ports série".to_string()),
                 (SideTab::Tunnels, "🔀", tunnels),
             ] {
-                if ui.selectable_label(false, egui::RichText::new(icon).size(16.0)).on_hover_text(tip).clicked() {
+                if ui.add(egui::Button::new(egui::RichText::new(icon).size(17.0)).frame(false).min_size(big)).on_hover_text(tip).clicked() {
                     select = Some(tab);
                 }
             }
@@ -157,7 +168,11 @@ impl OxyApp {
                 let row = |ui: &mut Ui, s: &ServerProfile, action: &mut Option<ServerAction>, sel: &mut Option<u64>| {
                     let resp = ui
                         .selectable_label(selected == Some(s.id), format!("🖧 {}", s.display_name()))
-                        .on_hover_text(format!("{}\nDouble-clic : fichiers · clic droit : terminal, tunnel…", s.target()));
+                        .on_hover_text(match s.files {
+                            crate::config::FileProtocol::Sftp => format!("{}\nDouble-clic : fichiers · clic droit : terminal, tunnel…", s.target()),
+                            crate::config::FileProtocol::Scp => format!("{}\nFichiers par SCP · double-clic : fichiers · clic droit : terminal…", s.target()),
+                            crate::config::FileProtocol::None => format!("{}\nTerminal seulement · double-clic : terminal", s.target()),
+                        });
                     if resp.clicked() {
                         *sel = Some(s.id);
                     }

@@ -1,0 +1,7 @@
+# libssh2 est compilé avec Oxyterm (crate libssh2-sys). Depuis la version 1.11.1,
+# il désactive par défaut la signature ssh-rsa (SHA-1) et le contrôle hmac-sha1.
+# De vieux serveurs n'ont rien d'autre (dropbear des routeurs et cartes embarquées) :
+# on les garde, en dernier choix (OpenSSH : « HostKeyAlgorithms +ssh-rsa »).
+# Un test vérifie qu'ils sont bien présents.
+[env]
+CFLAGS = "-DLIBSSH2_RSA_SHA1_ENABLE -DLIBSSH2_HMAC_SHA1_ENABLE"

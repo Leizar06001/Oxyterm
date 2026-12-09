@@ -141,6 +141,16 @@ impl OxyApp {
     /// Ouvre ce qui est demandé et le note dans les sessions récentes.
     pub(super) fn launch(&mut self, l: Launch) {
         let server = |app: &Self, id: u64| app.config.server(id).cloned();
+        // Serveur sans explorateur de fichiers : son terminal à la place.
+        let l = match l {
+            Launch::Files(id) | Launch::FilesTerminal(id)
+                if self.config.server(id).is_some_and(|p| p.files == crate::config::FileProtocol::None) =>
+            {
+                self.set_flash("Pas d'explorateur de fichiers pour ce serveur (réglé sur « Aucun ») : terminal ouvert", false);
+                Launch::Terminal(id)
+            }
+            l => l,
+        };
         let recent = match l {
             Launch::Files(id) => server(self, id).map(|p| {
                 self.open_session(p);

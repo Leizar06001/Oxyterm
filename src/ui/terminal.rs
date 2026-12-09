@@ -102,12 +102,38 @@ pub struct TermPrefs {
     pub theme: TermTheme,
     /// Barre de surveillance sous les terminaux SSH.
     pub monitor: bool,
+    /// Lignes d'historique.
+    pub scrollback: usize,
+    /// Copier la sélection dès qu'elle est faite.
+    pub copy_on_select: bool,
 }
 
 impl Default for TermPrefs {
     fn default() -> Self {
-        Self { font_size: TERMINAL_FONT_SIZE, theme: TermTheme::default(), monitor: true }
+        Self { font_size: TERMINAL_FONT_SIZE, theme: TermTheme::default(), monitor: true, scrollback: 10_000, copy_on_select: false }
     }
+}
+
+impl TermPrefs {
+    pub fn from_settings(s: &crate::config::Settings) -> Self {
+        Self {
+            font_size: s.terminal_font_size,
+            theme: s.terminal_theme,
+            monitor: s.remote_monitor,
+            scrollback: s.scrollback,
+            copy_on_select: s.copy_on_select,
+        }
+    }
+}
+
+/// Dossier des journaux (réglage de l'application, gardé dans la mémoire d'egui).
+pub fn logs_dir(ctx: &egui::Context) -> std::path::PathBuf {
+    ctx.data(|d| d.get_temp::<std::path::PathBuf>(Id::new("oxyterm-logs-dir")))
+        .unwrap_or_else(|| crate::config::home_dir().join("oxyterm-logs"))
+}
+
+pub fn set_logs_dir(ctx: &egui::Context, dir: std::path::PathBuf) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("oxyterm-logs-dir"), dir));
 }
 
 impl TermPrefs {
@@ -193,6 +219,8 @@ pub struct Terminal {
     /// Souris transmise au programme : bouton enfoncé (code), dernière case.
     mouse_down: Option<u8>,
     mouse_cell: Option<(usize, usize)>,
+    /// Lignes d'historique en vigueur (réglage appliqué à l'affichage).
+    scrollback: usize,
 }
 
 impl Terminal {
@@ -213,6 +241,7 @@ impl Terminal {
             hover_link: None,
             mouse_down: None,
             mouse_cell: None,
+            scrollback: 10_000,
         }
     }
 
@@ -279,6 +308,10 @@ impl Terminal {
     /// avec [`Terminal::take_replies`].
     pub fn show(&mut self, ui: &mut Ui, keys: KeyOpts) -> Vec<u8> {
         let prefs = TermPrefs::get(ui.ctx());
+        if prefs.scrollback != self.scrollback {
+            self.scrollback = prefs.scrollback;
+            self.term.set_options(TermConfig { scrolling_history: prefs.scrollback, ..TermConfig::default() });
+        }
         let pal = palette(prefs.theme);
         let font = FontId::monospace(prefs.font_size);
         let (cw, rh) = ui.ctx().fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
@@ -606,13 +639,26 @@ impl Terminal {
         if resp.double_clicked() {
             self.term.selection = Some(Selection::new(SelectionType::Semantic, point, side));
         } else if resp.drag_started() {
-            self.term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+            // Depuis l'endroit où le bouton a été enfoncé (le glisser n'est
+            // reconnu que quelques pixels plus loin).
+            let start = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+            let (p0, s0) = self.cell_at(start, origin, cw, rh);
+            let mut sel = Selection::new(SelectionType::Simple, p0, s0);
+            sel.update(point, side);
+            self.term.selection = Some(sel);
         } else if resp.dragged() {
             if let Some(sel) = self.term.selection.as_mut() {
                 sel.update(point, side);
             }
         } else if resp.clicked() {
             self.term.selection = None;
+        }
+        // Copie à la sélection (réglage) : à la fin du glisser, ou d'un double-clic.
+        if (resp.drag_stopped() || resp.double_clicked())
+            && TermPrefs::get(ui.ctx()).copy_on_select
+            && let Some(text) = self.selection_text().filter(|t| !t.is_empty())
+        {
+            ui.ctx().copy_text(text);
         }
         out
     }
@@ -1367,6 +1413,55 @@ mod tests {
         // Le programme quitte (1000l) : plus rien n'est envoyé.
         t.feed(b"\x1b[?1002l\x1b[?1000l");
         assert!(run(&mut t, vec![button(true, Modifiers::NONE)]).is_empty());
+    }
+
+    /// Réglages des préférences : copie à la sélection, taille de l'historique.
+    #[test]
+    fn copy_on_select_and_scrollback() {
+        let ctx = egui::Context::default();
+        let mut t = Terminal::new();
+        let keys = KeyOpts { enter: b"\r", ctrl_v_pastes: false };
+        TermPrefs { copy_on_select: true, scrollback: 1_000, ..TermPrefs::default() }.set(&ctx);
+        let run = |t: &mut Terminal, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                t.show(ui, keys);
+            });
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+        };
+        t.feed(b"bonjour le monde");
+        run(&mut t, vec![]);
+        // Glisser du début à la fin de « bonjour » : copié sans Ctrl+C.
+        let font = FontId::monospace(TermPrefs::get(&ctx).font_size);
+        let cw = ctx.fonts_mut(|f| f.glyph_width(&font, 'M'));
+        let y = PAD + 4.0;
+        let from = Pos2::new(PAD + 1.0, y);
+        let to = Pos2::new(PAD + cw * 7.0 - 1.0, y);
+        let b = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        run(&mut t, vec![Event::PointerMoved(from), b(from, true)]);
+        run(&mut t, vec![Event::PointerMoved(Pos2::new(from.x + 20.0, y))]);
+        run(&mut t, vec![Event::PointerMoved(to)]);
+        let copied = run(&mut t, vec![b(to, false)]);
+        assert_eq!(copied.as_deref(), Some("bonjour"));
+        // Sans le réglage : rien n'est copié.
+        TermPrefs { copy_on_select: false, scrollback: 1_000, ..TermPrefs::default() }.set(&ctx);
+        run(&mut t, vec![Event::PointerMoved(from), b(from, true)]);
+        run(&mut t, vec![Event::PointerMoved(Pos2::new(from.x + 20.0, y))]);
+        run(&mut t, vec![Event::PointerMoved(to)]);
+        assert_eq!(run(&mut t, vec![b(to, false)]), None);
+        // Historique limité au réglage.
+        for i in 0..3_000 {
+            t.feed(format!("ligne {i}\r\n").as_bytes());
+        }
+        run(&mut t, vec![]);
+        assert!(t.term.grid().history_size() <= 1_000, "{}", t.term.grid().history_size());
     }
 
     #[test]

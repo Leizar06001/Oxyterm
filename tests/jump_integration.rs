@@ -30,18 +30,18 @@ fn connects_through_jump_host() {
     let path = dir.join("par-le-rebond.bin");
     {
         let conn = ssh::connect(&target, &cache, &prompter).expect("connexion par le rebond");
-        let mut f = conn.sftp.create(&path).expect("création distante");
+        let mut f = conn.fs.create(&path, 0o644, data.len() as u64, None).expect("création distante");
         f.write_all(&data).unwrap();
-        drop(f);
+        f.finish().unwrap();
         let mut back = Vec::new();
-        conn.sftp.open(&path).unwrap().read_to_end(&mut back).unwrap();
+        conn.fs.open_read(&path, 0).unwrap().0.read_to_end(&mut back).unwrap();
         assert_eq!(back, data);
     }
     assert_eq!(fs::read(&path).unwrap(), data);
 
     // Seconde connexion avec le même cache (comme la connexion des transferts).
     let conn = ssh::connect(&target, &cache, &prompter).expect("seconde connexion par le rebond");
-    assert!(conn.sftp.stat(&path).is_ok());
+    assert!(conn.fs.stat(&path).unwrap().is_some());
     drop(conn);
     server.kill_all();
     let _ = fs::remove_dir_all(&dir);

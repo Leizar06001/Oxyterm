@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::fsentry::FileEntry;
 use crate::prompt::{PromptKind, PromptReply, PromptRequest, Prompter};
+use crate::remote::RemoteError;
 use crate::ssh::{self, AuthCache, ConnectParams};
 use crate::transfer::TransferEnd;
 
@@ -112,9 +113,7 @@ fn browse_worker(
         return;
     }
 
-    let lost = |e: &ssh2::Error| -> Option<String> {
-        ssh::is_connection_error(e).then(|| format!("Connexion perdue : {}", ssh::describe(e)))
-    };
+    let lost = |e: &RemoteError| -> Option<String> { e.lost.then(|| format!("Connexion perdue : {e}")) };
 
     loop {
         let cmd = match cmd_rx.recv_timeout(Duration::from_secs(20)) {
@@ -132,23 +131,23 @@ fn browse_worker(
                 return;
             }
         };
-        let result: Result<SessionEvent, ssh2::Error> = match cmd {
-            BrowseCmd::List(path) => match ssh::list_remote(&conn.sftp, &path) {
+        let fs = &conn.fs;
+        let result: Result<SessionEvent, RemoteError> = match cmd {
+            BrowseCmd::List(path) => match fs.list(&path) {
                 Ok(entries) => Ok(SessionEvent::Listing { path, entries }),
-                Err(e) if ssh::is_connection_error(&e) => Err(e),
-                Err(e) => Ok(SessionEvent::ListError { error: format!("{} : {}", path.display(), ssh::describe(&e)), path }),
+                Err(e) if e.lost => Err(e),
+                Err(e) => Ok(SessionEvent::ListError { error: format!("{} : {e}", path.display()), path }),
             },
-            BrowseCmd::Mkdir(path) => conn
-                .sftp
+            BrowseCmd::Mkdir(path) => fs
                 .mkdir(&path, 0o755)
                 .map(|_| SessionEvent::OpDone(format!("Dossier créé : {}", path.display())))
                 .or_else(|e| op_error(e, format!("Création de {}", path.display()))),
-            BrowseCmd::Rename { from, to } => conn
-                .sftp
-                .rename(&from, &to, None)
+            BrowseCmd::Rename { from, to } => fs
+                .rename(&from, &to)
                 .map(|_| SessionEvent::OpDone(format!("Renommé : {} ➡ {}", from.display(), to.display())))
                 .or_else(|e| op_error(e, format!("Renommage de {}", from.display()))),
-            BrowseCmd::Chmod { path, mode } => ssh::chmod_remote(&conn.sftp, &path, mode)
+            BrowseCmd::Chmod { path, mode } => fs
+                .chmod(&path, mode)
                 .map(|_| SessionEvent::OpDone(format!("Droits de {} : {:o}", path.display(), mode & 0o7777)))
                 .or_else(|e| op_error(e, format!("Changement des droits de {}", path.display()))),
             BrowseCmd::Delete(paths) => {
@@ -156,7 +155,7 @@ fn browse_worker(
                 let mut failure = None;
                 for p in &paths {
                     send(SessionEvent::Status(format!("Suppression de {}…", p.display())));
-                    match ssh::remove_remote(&conn.sftp, p) {
+                    match fs.remove_all(p) {
                         Ok(n) => count += n,
                         Err(e) => {
                             failure = Some((p.clone(), e));
@@ -177,7 +176,7 @@ fn browse_worker(
                 }
             }
             Err(e) => {
-                let msg = lost(&e).unwrap_or_else(|| ssh::describe(&e));
+                let msg = lost(&e).unwrap_or_else(|| e.to_string());
                 send(SessionEvent::Disconnected(Some(msg)));
                 return;
             }
@@ -186,10 +185,6 @@ fn browse_worker(
 }
 
 /// Erreur d'opération : remonte les pertes de connexion, sinon un `OpError`.
-fn op_error(e: ssh2::Error, what: String) -> Result<SessionEvent, ssh2::Error> {
-    if ssh::is_connection_error(&e) {
-        Err(e)
-    } else {
-        Ok(SessionEvent::OpError(format!("{what} : {}", ssh::describe(&e))))
-    }
+fn op_error(e: RemoteError, what: String) -> Result<SessionEvent, RemoteError> {
+    if e.lost { Err(e) } else { Ok(SessionEvent::OpError(format!("{what} : {e}"))) }
 }

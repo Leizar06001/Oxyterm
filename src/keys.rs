@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ssh_key::{HashAlg, LineEnding, PrivateKey, private::Ed25519Keypair};
-use ssh2::{OpenFlags, OpenType, Sftp};
+use ssh2::{OpenFlags, OpenType};
 
 use crate::config::AuthMethod;
 use crate::prompt::Prompter;
+use crate::remote::{RemoteFs, Scp, sh_quote};
 use crate::ssh::{self, AuthCache, ConnectParams};
 
 /// Paire créée.
@@ -109,8 +110,12 @@ fn key_blob(line: &str) -> Option<&str> {
 
 /// Ajoute la clé à `authorized_keys` sur le serveur (dossier créé en 0700,
 /// fichier en 0600). Renvoie `false` si elle y était déjà.
-pub fn install(sftp: &Sftp, authorized_keys: &Path, public_line: &str) -> Result<bool> {
+pub fn install(fs: &RemoteFs, authorized_keys: &Path, public_line: &str) -> Result<bool> {
     let blob = key_blob(public_line).ok_or_else(|| anyhow!("Ligne de clé publique invalide"))?;
+    let sftp = match fs {
+        RemoteFs::Sftp(s) => s,
+        RemoteFs::Scp(s) => return install_by_shell(s, authorized_keys, public_line, blob),
+    };
     let describe = |e: ssh2::Error| ssh::describe(&e);
     if let Some(dir) = authorized_keys.parent()
         && sftp.stat(dir).is_err()
@@ -143,6 +148,22 @@ pub fn install(sftp: &Sftp, authorized_keys: &Path, public_line: &str) -> Result
     Ok(true)
 }
 
+/// Installation par des commandes du shell (serveur sans SFTP).
+fn install_by_shell(scp: &Scp, authorized_keys: &Path, public_line: &str, blob: &str) -> Result<bool> {
+    let file = sh_quote(&authorized_keys.to_string_lossy());
+    let dir = authorized_keys.parent().map(|d| sh_quote(&d.to_string_lossy())).unwrap_or_else(|| "'.'".into());
+    let script = format!(
+        "umask 077; [ -d {dir} ] || mkdir -p -- {dir} || exit 1\n\
+         if [ -f {file} ] && grep -qF -- {b} {file}; then echo present; exit 0; fi\n\
+         if [ -s {file} ] && [ \"$(tail -c 1 {file} | od -An -c | tr -d ' ')\" != '\\n' ]; then echo >> {file}; fi\n\
+         printf '%s\\n' {line} >> {file} && chmod 600 -- {file} && echo added",
+        b = sh_quote(blob),
+        line = sh_quote(public_line.trim()),
+    );
+    let out = scp.run(&script).map_err(|e| anyhow!("Écriture de {} : {e}", authorized_keys.display()))?;
+    Ok(out.trim() == "added")
+}
+
 /// Résultat d'une installation.
 #[derive(Debug)]
 pub struct Installed {
@@ -168,7 +189,7 @@ pub fn install_and_verify(
     let conn = ssh::connect(params, cache, prompter)?;
     let target = authorized_keys.map(Path::to_path_buf).unwrap_or_else(|| conn.home.join(".ssh").join("authorized_keys"));
     prompter.status(&format!("Ajout de la clé dans {}…", target.display()));
-    let added = install(&conn.sftp, &target, &public_line)?;
+    let added = install(&conn.fs, &target, &public_line)?;
     let _ = conn.session.disconnect(None, "Clé installée", None);
     drop(conn);
 

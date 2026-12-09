@@ -196,7 +196,7 @@ impl Lister {
             }
             Lister::Remote(c, root) => {
                 let dir = root.join(rel);
-                ssh::list_remote(&c.sftp, &dir).map_err(|e| format!("{} : {}", dir.display(), ssh::describe(&e)))
+                c.fs.list(&dir).map_err(|e| format!("{} : {e}", dir.display()))
             }
         }
     }

@@ -77,23 +77,34 @@ impl AuthCache {
 
 pub struct Connection {
     pub session: Session,
-    pub sftp: Sftp,
-    /// Dossier personnel distant (résolu par `realpath(".")`).
+    /// Accès aux fichiers (SFTP ou SCP, selon le serveur).
+    pub fs: crate::remote::RemoteFs,
+    /// Dossier personnel distant (résolu par `realpath(".")` ou `pwd`).
     pub home: PathBuf,
 }
 
-/// Connexion SSH avec SFTP (navigation et transferts).
+/// Connexion SSH avec accès aux fichiers (navigation et transferts) : SFTP,
+/// ou SCP si le serveur est réglé ainsi.
 pub fn connect(params: &ConnectParams, cache: &AuthCache, prompter: &dyn Prompter) -> Result<Connection> {
+    use crate::config::FileProtocol;
+    use crate::remote::{RemoteFs, Scp};
     let sess = connect_session(params, cache, prompter)?;
+    if params.profile.files == FileProtocol::Scp {
+        prompter.status("Vérification de scp…");
+        let scp = Scp { sess: sess.clone() };
+        let home = scp.home().map_err(|e| anyhow!("{e}"))?;
+        return Ok(Connection { session: sess, fs: RemoteFs::Scp(scp), home });
+    }
     prompter.status("Ouverture du canal SFTP…");
     let sftp = sess.sftp().map_err(|e| {
         anyhow!(
-            "Impossible d'ouvrir le sous-système SFTP ({}). Le serveur l'a-t-il activé (Subsystem sftp) ?",
+            "Impossible d'ouvrir le sous-système SFTP ({}). Le serveur l'a-t-il activé (Subsystem sftp) ? \
+             Sinon, choisissez SCP dans la fiche du serveur (« Explorateur de fichiers »).",
             describe(&e)
         )
     })?;
     let home = sftp.realpath(Path::new(".")).unwrap_or_else(|_| PathBuf::from("/"));
-    Ok(Connection { session: sess, sftp, home })
+    Ok(Connection { session: sess, fs: RemoteFs::Sftp(sftp), home })
 }
 
 /// Connexion SSH authentifiée, sans SFTP (tunnels, terminal…).
@@ -921,6 +932,19 @@ mod tests {
 
     fn ask(k: &mut KbdPrompter, text: &'static str, echo: bool) -> Vec<String> {
         k.prompt("alice", "", &[ssh2::Prompt { text: Cow::Borrowed(text), echo }])
+    }
+
+    /// Vieux serveurs (dropbear des routeurs) : ssh-rsa et hmac-sha1 doivent
+    /// rester disponibles (voir .cargo/config.toml), en dernier choix.
+    #[test]
+    fn legacy_algorithms_are_compiled_in() {
+        let s = Session::new().unwrap();
+        let hostkeys = s.supported_algs(MethodType::HostKey).unwrap();
+        assert!(hostkeys.contains(&"ssh-rsa"), "ssh-rsa absent de libssh2 : {hostkeys:?}");
+        let macs = s.supported_algs(MethodType::MacCs).unwrap();
+        assert!(macs.contains(&"hmac-sha1"), "hmac-sha1 absent de libssh2 : {macs:?}");
+        let prefs = knownhosts::hostkey_preferences(&[]);
+        assert!(prefs.ends_with("ssh-rsa"), "ssh-rsa en dernier : {prefs}");
     }
 
     #[test]

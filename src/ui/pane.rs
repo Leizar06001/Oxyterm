@@ -104,6 +104,8 @@ pub struct PaneOpts<'a> {
     /// Dossiers favoris de ce que montre le volet (`None` : serveur non
     /// enregistré, sans favoris).
     pub bookmarks: Option<&'a [String]>,
+    /// Flèche vers l'autre explorateur, d'après sa place (➡ ⬅ ⬆ ⬇).
+    pub arrow: &'a str,
 }
 
 impl PaneState {
@@ -226,10 +228,10 @@ fn bookmarks_button(ui: &mut Ui, pane: &PaneState, opts: &PaneOpts, actions: &mu
     });
 }
 
-fn transfer_label(pane: &PaneState, opts: &PaneOpts, n: usize) -> String {
-    match pane.side {
-        Side::Left => format!("{} ({n}) ➡", opts.verb),
-        Side::Right => format!("⬅ {} ({n})", opts.verb),
+fn transfer_label(_pane: &PaneState, opts: &PaneOpts, n: usize) -> String {
+    match opts.arrow {
+        "⬅" | "⬆" => format!("{} {} ({n})", opts.arrow, opts.verb),
+        a => format!("{} ({n}) {a}", opts.verb),
     }
 }
 
@@ -629,7 +631,10 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
             egui::StrokeKind::Inside,
         );
     }
-    if let Some(payload) = zone.dnd_release_payload::<DragPayload>()
+    // (`dnd_release_payload` retire aussi une charge d'un autre type, comme le
+    // déplacement d'une fenêtre : seulement des fichiers ici.)
+    if DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx())
+        && let Some(payload) = zone.dnd_release_payload::<DragPayload>()
         && payload.side != pane.side
         && payload.tab == opts.tab
     {

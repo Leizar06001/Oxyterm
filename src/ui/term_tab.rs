@@ -97,6 +97,8 @@ pub struct EmbedOpts<'a> {
     /// Volet d'un onglet de terminaux scindé (pas d'un onglet de fichiers) :
     /// `Some(peut encore scinder)`.
     pub split: Option<bool>,
+    /// Onglet de fichiers dont la disposition est modifiable : poignée ☰.
+    pub handle: Option<u64>,
 }
 
 pub enum EmbedAction {
@@ -151,7 +153,7 @@ impl TermTab {
     }
 
     /// Démarre ou arrête le journal de la session.
-    fn toggle_log(&mut self) -> (String, bool) {
+    fn toggle_log(&mut self, dir: std::path::PathBuf) -> (String, bool) {
         if let Some(log) = self.log.take() {
             let msg = format!("Journal enregistré : {}", log.path.display());
             drop(log);
@@ -161,7 +163,6 @@ impl TermTab {
             TermTarget::Ssh(_) => "ssh",
             _ => "local",
         };
-        let dir = home_dir().join("oxyterm-logs");
         match crate::textlog::TextLog::create(&dir, prefix, &self.name()) {
             Ok(log) => {
                 let msg = format!("Session enregistrée dans {}", log.path.display());
@@ -461,6 +462,9 @@ impl TermTab {
             ui.button(label).on_hover_text(tip).clicked()
         };
         ui.horizontal(|ui| {
+            if let Some(tab) = embed.as_ref().and_then(|e| e.handle) {
+                super::layout::handle(ui, super::layout::LayoutDrag { tab, item: super::layout::Item::Terminal });
+            }
             status_dot(ui, self.status_color()).on_hover_text(self.tooltip());
             match &embed {
                 Some(e) if e.targets.len() > 1 => {
@@ -530,11 +534,11 @@ impl TermTab {
             }
             let (icon, text, tip) = match &self.log {
                 Some(l) => ("⏹", "Arrêter le journal", format!("Session enregistrée dans {}", l.path.display())),
-                None => ("⏺", "Journal", "Enregistre la session (texte affiché) dans un fichier de ~/oxyterm-logs".to_string()),
+                None => ("⏺", "Journal", "Enregistre la session (texte affiché) dans le dossier des journaux (Préférences)".to_string()),
             };
             let resp = ui.add(egui::Button::new(if compact { icon.to_string() } else { format!("{icon} {text}") }).selected(self.log.is_some()));
             if resp.on_hover_text(tip).clicked() {
-                out.flash = Some(self.toggle_log());
+                out.flash = Some(self.toggle_log(super::terminal::logs_dir(ui.ctx())));
             }
             if matches!(self.target, TermTarget::Ssh(_)) {
                 let mut prefs = TermPrefs::get(ui.ctx());

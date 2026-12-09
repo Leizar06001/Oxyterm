@@ -12,9 +12,10 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   configuration. Le bouton « ➕ » de la barre d'onglets propose les mêmes choix partout.
 - **Liste de gauche à onglets** : « SSH » (serveurs), « Série » (configurations enregistrées et
   ports détectés, avec une pastille verte quand l'appareil est branché) et « Tunnels » (état,
-  démarrage et arrêt d'un clic). Chacun a sa recherche et son menu contextuel. La liste se
-  replie d'elle-même à l'ouverture d'un onglet en un bandeau d'icônes (», 🖧, 🔌, 🔀) qui la
-  rouvre ; « « » la replie à la main, « 📌 » la fixe (elle ne se replie plus d'elle-même).
+  démarrage et arrêt d'un clic). Chacun a sa recherche et son menu contextuel. Ouverte au
+  lancement et quand plus aucun onglet n'est ouvert, la liste se replie d'elle-même à
+  l'ouverture d'un onglet en un bandeau d'icônes (», 🖧, 🔌, 🔀) qui la rouvre ; « « » la replie
+  à la main, « 📌 » la fixe (elle ne se replie plus d'elle-même).
 - **Gestionnaire de serveurs** : ajout, modification, duplication, suppression, groupes, recherche.
   Import en lecture seule des hôtes de `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`,
   `ProxyJump`).
@@ -40,13 +41,19 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   ordinateur (jamais de mot de passe). L'import ajoute ce qui manque sans rien modifier
   (identifiants renumérotés, doublons ignorés) et accepte aussi le `config.toml` d'un autre
   ordinateur ; les clés privées absentes de cet ordinateur sont signalées.
-- **Onglets** : clic du milieu pour fermer, clic droit pour reconnecter, dupliquer ou fermer les
+- **Onglets** en badges (pastille d'état, titre et croix de fermeture ensemble) : clic du milieu
+  pour fermer, clic droit pour reconnecter, dupliquer ou fermer les
   autres ; Ctrl+Tab et Ctrl+Maj+Tab pour passer de l'un à l'autre. Les onglets ouverts à la
   fermeture (fichiers avec leurs dossiers, terminaux, ports série) sont rouverts au lancement
   suivant, y compris après une mise à jour (désactivable dans Fichier → Préférences).
 - **Authentification** : agent SSH (toutes les clés chargées sont essayées), clé privée (phrase de
   passe demandée si nécessaire), mot de passe, keyboard-interactive (OTP / 2FA). Le mode
   « Automatique » essaie dans l'ordre : clé du profil, agent, `~/.ssh/id_*`, mot de passe.
+- **Vieux serveurs** (dropbear des routeurs et cartes embarquées) : la clé d'hôte `ssh-rsa`
+  (SHA-1), les clés RSA signées en SHA-1 et le contrôle `hmac-sha1` restent acceptés, en dernier
+  choix seulement (comme `HostKeyAlgorithms +ssh-rsa` d'OpenSSH). libssh2 les désactive par défaut
+  depuis la version 1.11.1 : `.cargo/config.toml` les réactive à la compilation, et un test le
+  vérifie.
 - **Vérification des clés d'hôte** via `~/.ssh/known_hosts`, compatible OpenSSH : entrées hachées,
   jokers, `[hôte]:port`, `@revoked`. Si la clé est inconnue, l'empreinte SHA256 s'affiche et doit
   être acceptée. Si la clé a changé, la connexion est refusée avec un avertissement.
@@ -59,11 +66,16 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   - colonnes triables (nom, taille, date, droits), redimensionnables sauf « Nom » qui prend la
     place restante ; dans un volet étroit, toutes les colonnes restent et la liste défile
     horizontalement (Maj + molette, ou glisser à deux doigts sur un pavé tactile) ;
-  - la poignée entre les volets se glisse (les proportions sont gardées quand la fenêtre change) ;
-    un double-clic redonne des parts égales ;
+  - **disposition libre** : chaque fenêtre de l'onglet (les deux explorateurs, le terminal) a une
+    poignée ☰ ; la glisser sur le bord d'une autre fenêtre l'y accole (à gauche, à droite, au-dessus,
+    en dessous), au centre les échange (Échap annule ; un aperçu montre la place). Menu
+    « ☰ Disposition » : « Enregistrer comme disposition par défaut » (reprise par les nouveaux
+    onglets), revenir à celle-ci, ou à celle d'origine ;
+  - les séparations entre fenêtres se glissent (les proportions sont gardées quand la fenêtre
+    change) ; un double-clic redonne des parts égales ;
   - sélection multiple (Ctrl / Maj), filtre, affichage ou non des fichiers cachés ;
-  - « ↔ Inverser » échange la gauche et la droite (connexions, dossiers, sélections et largeurs
-    sont gardés) ;
+  - « ↔ Inverser » échange le contenu des deux explorateurs (connexions, dossiers, sélections et
+    largeurs sont gardés) ; la flèche du bouton de transfert suit la place de l'autre explorateur ;
   - « 🖥 Terminal » ouvre un terminal à côté des fichiers (à droite, ou en bas : bouton ⬇ / ➡),
     sur le serveur du volet actif et sans redemander le mot de passe ; les deux volets reprennent
     alors des largeurs égales. Le bouton 📂 y fait un `cd` vers le dossier affiché ; la liste en
@@ -179,6 +191,12 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   Il faut appartenir au groupe `dialout` (`sudo usermod -aG dialout $USER`, puis rouvrir la
   session). À l'ouverture du port, Linux active DTR : beaucoup de cartes Arduino et ESP32
   redémarrent alors, comme avec tout autre logiciel de terminal.
+- **Préférences** (Fichier → Préférences), par sections : Interface (thème clair, sombre ou du
+  système ; taille de l'interface ; liste de gauche fixée), Terminal (couleurs, police, historique,
+  copie à la sélection, barre de surveillance), Fichiers et transferts (fichiers cachés, conduite
+  si le fichier existe, transferts simultanés, explorateur des nouveaux serveurs, éditeur, dossier
+  des journaux), Connexion (délai), Démarrage (onglets rouverts, mises à jour). Tout s'applique
+  sans redémarrer.
 - **Mises à jour** : au lancement (puis une fois par jour), Oxyterm regarde sur GitHub si une
   version plus récente est publiée ; si oui, un bouton « ⬆ Oxyterm X.Y.Z » apparaît dans la barre
   de menus. « Télécharger et installer » récupère le fichier de cette plateforme, vérifie la
@@ -189,9 +207,17 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   demande ; la vérification au lancement se désactive dans Fichier → Préférences. Le programme
   doit pouvoir écrire dans son propre dossier (sinon, la page de la version est proposée).
 
-> Pourquoi SFTP plutôt que SCP ? SCP ne sait ni lister un dossier, ni renommer, ni supprimer.
-> SFTP, le sous-système de fichiers de SSH (activé par défaut sur OpenSSH), fait tout cela et
-> transfère aussi bien. C'est également ce qu'utilise le navigateur de fichiers de MobaXterm.
+- **Explorateur de fichiers par serveur** (fiche du serveur, comme le « type d'explorateur SSH » de
+  MobaXterm) :
+  - **SFTP** (par défaut, recommandé) : le sous-système de fichiers de SSH, actif sur OpenSSH ;
+  - **SCP**, pour les serveurs sans SFTP (routeurs, OpenWrt avec dropbear, systèmes embarqués) :
+    les fichiers passent par `scp`, la liste et les opérations par des commandes du shell (`stat`,
+    ou `ls -la` sur busybox ; `mkdir`, `mv`, `rm`, `chmod`), lancées par `sh -c`. Pas de reprise
+    des téléchargements ; avec `ls -la` seul, les dates sont à la minute (l'édition à distance peut
+    alors croire, à tort, un fichier modifié sur le serveur). Les clés SSH s'installent aussi ;
+  - **Aucun** : terminal seulement (double-clic ouvre le terminal).
+
+  Un serveur sans SFTP refusé en mode SFTP l'indique, avec le conseil de passer en SCP.
 
 ## Compilation
 
@@ -205,6 +231,10 @@ cargo build --release
 ```
 
 Installation dans `~/.cargo/bin` : `cargo install --path .`
+
+libssh2 est compilé avec Oxyterm. `.cargo/config.toml` lui passe `CFLAGS` pour garder `ssh-rsa`
+et `hmac-sha1` (vieux serveurs) ; une variable `CFLAGS` déjà définie dans l'environnement
+l'emporte : ajoutez-y alors `-DLIBSSH2_RSA_SHA1_ENABLE -DLIBSSH2_HMAC_SHA1_ENABLE`.
 
 Versions publiées (page « Releases » de GitHub) : paquet `.deb` (Debian, Ubuntu…,
 `sudo apt install ./oxyterm_*.deb`, avec raccourci dans le menu des applications), AppImage
@@ -289,7 +319,10 @@ noms de fichiers (`src/update.rs`) : les changer des deux côtés à la fois.
 | Inverser les volets | bouton « ↔ Inverser » au-dessus des volets, ou menu Session |
 | Terminal à côté des fichiers | bouton « 🖥 Terminal » au-dessus des volets, ou menu Session |
 | Masquer le volet local | bouton « 💻 Volet local » (terminal affiché, un volet local et un serveur) |
-| Largeur des volets | glisser la poignée ; double-clic : parts égales |
+| Largeur des volets | glisser la séparation ; double-clic : parts égales |
+| Déplacer une fenêtre (explorateur, terminal) | glisser sa poignée ☰ sur le bord d'une autre fenêtre (centre : échanger) |
+| Disposition par défaut | menu « ☰ Disposition » → « Enregistrer comme disposition par défaut » |
+| Serveur sans SFTP | fiche du serveur → « Explorateur de fichiers » : SCP |
 | Changer d'onglet | Ctrl+Tab, Ctrl+Maj+Tab ; clic du milieu ferme un onglet |
 | Palette de commandes | Cmd/Ctrl+Maj+P, puis quelques lettres et Entrée |
 | Plus de mot de passe | clic droit sur un serveur → « Installer une clé SSH… » |
@@ -338,6 +371,13 @@ terminal_theme = "dark"        # dark | light | solarized | gruvbox
 sidebar_pinned = false         # true : la liste de gauche ne se replie pas à l'ouverture d'un onglet
 remote_monitor = true          # barre de surveillance sous les terminaux SSH
 parallel_transfers = 4         # fichiers transférés en même temps (1 à 8)
+ui_theme = "system"            # system | dark | light
+ui_zoom = 1.0                  # taille de l'interface (0.7 à 2.0)
+scrollback = 10000             # lignes d'historique des terminaux
+copy_on_select = false         # copier la sélection d'un terminal dès qu'elle est faite
+default_files = "sftp"         # explorateur proposé pour un nouveau serveur : sftp | scp | none
+# logs_dir = "~/oxyterm-logs"  # journaux des terminaux et des ports série
+# default_layout = …           # disposition par défaut (enregistrée par le menu ☰ Disposition)
 # known_hosts = "/chemin/vers/known_hosts"   # défaut : ~/.ssh/known_hosts
 
 [[server]]
@@ -348,6 +388,7 @@ host = "203.0.113.10"
 port = 22
 username = "deploy"
 auth = "auto"                  # auto | agent | key | password
+files = "scp"                  # explorateur : sftp (défaut, non écrit) | scp | none
 key_path = "/home/moi/.ssh/id_ed25519"
 remote_dir = "/var/www"        # facultatif (défaut : dossier personnel)
 local_dir = "~/projets"        # facultatif
@@ -438,6 +479,14 @@ connexions : contenu identique octet par octet, progression exacte, une seule qu
 jetable puis s'y connecte avec elle seule ; une deuxième installation n'ajoute rien. Le fichier
 `authorized_keys` visé est celui du dossier du test, jamais `~/.ssh`.
 
+`tests/scp_integration.rs` utilise un `sshd` **sans SFTP** : liste, création, renommage (sans
+écraser), droits, suppression, envoi et téléchargement d'une arborescence aux noms piégeux
+(espaces, apostrophe, tiret initial) sur plusieurs connexions, remplacement, annulation sans
+fichier incomplet, et installation d'une clé SSH par le shell.
+
+`tests/legacy_integration.rs` se connecte à un `sshd` restreint à la clé d'hôte `ssh-rsa`, au
+contrôle `hmac-sha1` et aux signatures RSA en SHA-1 (comme dropbear 2019 sur un routeur).
+
 `tests/monitor_integration.rs` lit les relevés d'un `sshd` jetable et vérifie qu'aucune question
 n'est posée quand une phrase de passe manque (la surveillance est alors indisponible).
 
@@ -472,6 +521,7 @@ src/
 ├── keys.rs        clés SSH : création Ed25519, installation (authorized_keys), vérification
 ├── portable.rs    export / import de la configuration entre ordinateurs
 ├── compare.rs     comparaison de deux arborescences (locales ou distantes)
+├── remote.rs      accès aux fichiers d'un serveur : SFTP, ou SCP et commandes du shell
 ├── monitor.rs     surveillance d'un serveur Linux (/proc) par une connexion à part
 ├── textlog.rs     journal de session en texte brut (séquences d'échappement retirées)
 ├── sys.rs         ce qui dépend du système : poll / WSAPoll, réveil des threads, droits

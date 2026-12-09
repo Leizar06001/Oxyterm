@@ -96,9 +96,14 @@ impl OxyApp {
         for s in &self.config.servers {
             let name = s.display_name();
             let hint = if s.group.is_empty() { s.target() } else { format!("{} · {}", s.target(), s.group) };
-            push(format!("📁 {name} — fichiers"), hint.clone(), Command::Launch(Launch::Files(s.id)));
+            let files = s.files != crate::config::FileProtocol::None;
+            if files {
+                push(format!("📁 {name} — fichiers"), hint.clone(), Command::Launch(Launch::Files(s.id)));
+            }
             push(format!("🖥 {name} — terminal SSH"), hint.clone(), Command::Launch(Launch::Terminal(s.id)));
-            push(format!("⊞ {name} — fichiers + terminal"), hint.clone(), Command::Launch(Launch::FilesTerminal(s.id)));
+            if files {
+                push(format!("⊞ {name} — fichiers + terminal"), hint.clone(), Command::Launch(Launch::FilesTerminal(s.id)));
+            }
             push(format!("🔑 {name} — installer une clé SSH"), hint, Command::Key(Some(s.id)));
         }
         for p in &self.config.serial_profiles {

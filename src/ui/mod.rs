@@ -5,6 +5,7 @@ mod dialogs;
 mod home;
 mod keys;
 mod palette;
+pub mod layout;
 mod pane;
 mod plot;
 mod snippets;
@@ -135,7 +136,7 @@ struct DebugOpts {
 }
 
 /// Largeur du bandeau d'icônes de la liste de gauche repliée.
-const SIDEBAR_STRIP: f32 = 34.0;
+const SIDEBAR_STRIP: f32 = 46.0;
 
 /// Message pour la barre d'état : (texte, erreur ?).
 type Flash = (String, bool);
@@ -163,6 +164,11 @@ pub struct OxyApp {
     sidebar_open: bool,
     /// Palette de commandes ouverte (Cmd/Ctrl+Maj+P).
     palette: Option<palette::Palette>,
+    /// Taille et thème de l'interface vus à l'image précédente : un changement
+    /// venu d'ailleurs que les préférences (zoom au clavier, menu Affichage)
+    /// est enregistré.
+    seen_zoom: f32,
+    seen_theme: egui::ThemePreference,
     /// Création ou installation d'une clé SSH en cours.
     key_job: Option<keys::KeyJob>,
     /// Recherches de la liste de gauche (une par onglet).
@@ -238,6 +244,8 @@ impl OxyApp {
             side_tab: SideTab::Ssh,
             sidebar_open: true,
             palette: None,
+            seen_zoom: 1.0,
+            seen_theme: egui::ThemePreference::System,
             key_job: None,
             server_filter: String::new(),
             serial_filter: String::new(),
@@ -271,12 +279,11 @@ impl OxyApp {
                 app.tunnels.push_log(LogLevel::Error, e);
             }
         }
-        TermPrefs {
-            font_size: app.config.settings.terminal_font_size,
-            theme: app.config.settings.terminal_theme,
-            monitor: app.config.settings.remote_monitor,
-        }
-        .set(&ctx);
+        // Cmd/Ctrl + / − / 0 : taille du texte des terminaux, pas de toute
+        // l'interface (réglée dans les préférences).
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        app.apply_settings(&ctx);
+        app.seen_theme = ctx.options(|o| o.theme_preference);
         snippets::set(&ctx, &app.config.snippets);
         if app.config.settings.restore_tabs {
             app.restore_tabs();
@@ -310,6 +317,8 @@ impl OxyApp {
                 _ => {}
             }
         }
+        // Liste de gauche ouverte au lancement (même si des onglets ont été rouverts).
+        app.sidebar_open = true;
         app
     }
 
@@ -381,7 +390,7 @@ impl OxyApp {
                 OpenTab::Files { left, right, left_dir, right_dir, terminal, .. } => {
                     let profile = |id: &Option<u64>, dir: &str| match id {
                         None => Some(None),
-                        Some(id) => self.config.server(*id).cloned().map(|mut p| {
+                        Some(id) => self.config.server(*id).filter(|p| p.files != crate::config::FileProtocol::None).cloned().map(|mut p| {
                             if !dir.is_empty() {
                                 p.remote_dir = dir.to_string();
                             }
@@ -460,6 +469,32 @@ impl OxyApp {
         self.tabs.push(tab);
         self.show_session(self.tabs.len() - 1);
         self.tab_opened();
+    }
+
+    /// Applique les réglages qui vivent dans egui ou dans les onglets :
+    /// terminaux, thème, taille de l'interface, transferts, journaux.
+    fn apply_settings(&mut self, ctx: &egui::Context) {
+        let s = &self.config.settings;
+        TermPrefs::from_settings(s).set(ctx);
+        terminal::set_logs_dir(ctx, s.logs_path());
+        ctx.set_theme(match s.ui_theme {
+            crate::config::UiTheme::System => egui::ThemePreference::System,
+            crate::config::UiTheme::Dark => egui::ThemePreference::Dark,
+            crate::config::UiTheme::Light => egui::ThemePreference::Light,
+        });
+        ctx.set_zoom_factor(s.ui_zoom.clamp(*crate::config::UI_ZOOM_RANGE.start(), *crate::config::UI_ZOOM_RANGE.end()));
+        for t in &self.tabs {
+            t.transfers.set_lanes(s.parallel_transfers);
+            t.set_policy(s.conflict_policy);
+        }
+    }
+
+    /// Plus aucun onglet ouvert : la liste de gauche réapparaît (elle reste
+    /// repliable à la main).
+    fn reveal_sidebar_if_empty(&mut self) {
+        if self.tabs.is_empty() && self.consoles.is_empty() {
+            self.sidebar_open = true;
+        }
     }
 
     /// Un onglet vient d'être ouvert : la liste de gauche se replie, sauf si
@@ -637,6 +672,7 @@ impl OxyApp {
             return;
         }
         self.consoles.remove(idx);
+        self.reveal_sidebar_if_empty();
         self.active_console = match self.active_console {
             Some(a) if a > idx => Some(a - 1),
             Some(a) if a == idx => None,
@@ -708,6 +744,7 @@ impl OxyApp {
             return;
         }
         self.tabs.remove(idx);
+        self.reveal_sidebar_if_empty();
         self.active = match self.active {
             _ if self.tabs.is_empty() => None,
             Some(a) if a > idx => Some(a - 1),
@@ -916,7 +953,11 @@ impl OxyApp {
             ServerAction::FilesTerminal(id) => self.launch(Launch::FilesTerminal(id)),
             ServerAction::ShowIn(id, side) => {
                 if let (Some(i), Some(p)) = (self.active, self.config.server(id).cloned()) {
-                    self.tabs[i].set_location(side, Some(p));
+                    if p.files == crate::config::FileProtocol::None {
+                        self.set_flash("Ce serveur n'a pas d'explorateur de fichiers (réglé sur « Aucun »).", true);
+                    } else {
+                        self.tabs[i].set_location(side, Some(p));
+                    }
                 }
             }
             ServerAction::Edit(id) => {
@@ -937,7 +978,8 @@ impl OxyApp {
                 }
             }
             ServerAction::New => {
-                let p = ServerProfile::new(self.config.next_id());
+                let mut p = ServerProfile::new(self.config.next_id());
+                p.files = self.config.settings.default_files;
                 self.dialog = Some(Dialog::EditServer(self.server_form(p, true)));
             }
             ServerAction::Import => self.import_ssh_config(),
@@ -1277,14 +1319,18 @@ impl OxyApp {
         egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let home = self.active.is_none() && !self.tunnels_page && self.active_console.is_none();
-                if ui.selectable_label(home, "🏠 Accueil").on_hover_text("Nouvelle session de tout type, sessions récentes").clicked() {
+                let (resp, _) = tab_badge(ui, Id::new("home-badge"), home, None, "🏠 Accueil", "Nouvelle session de tout type, sessions récentes", None);
+                if resp.clicked() {
                     self.show_home();
                 }
-                let resp = ui.menu_button("➕", |ui| home::new_session_menu(ui, &self.config, &self.ports, &mut launch));
-                if resp.response.clicked() {
+                // Même hauteur que les onglets.
+                let plus = ui
+                    .add(egui::Button::new("➕").min_size(egui::vec2(28.0, 24.0)))
+                    .on_hover_text("Nouvelle session : fichiers, terminal SSH ou local, port série, tunnel");
+                if plus.clicked() {
                     self.ports = crate::serial::list_ports();
                 }
-                resp.response.on_hover_text("Nouvelle session : fichiers, terminal SSH ou local, port série, tunnel");
+                egui::Popup::menu(&plus).show(|ui| home::new_session_menu(ui, &self.config, &self.ports, &mut launch));
                 if self.tunnels_page || self.tunnels.running_count() > 0 || !self.tunnels.prompts.is_empty() {
                     ui.separator();
                     let mut label = "🔀 Tunnels".to_string();
@@ -1295,11 +1341,9 @@ impl OxyApp {
                     if !self.tunnels.prompts.is_empty() {
                         label.push_str(" ❗");
                     }
-                    if ui
-                        .selectable_label(self.tunnels_page, label)
-                        .on_hover_text("Tunnels SSH : redirections de ports et proxy SOCKS")
-                        .clicked()
-                    {
+                    let tip = "Tunnels SSH : redirections de ports et proxy SOCKS";
+                    let (resp, _) = tab_badge(ui, Id::new("tunnels-badge"), self.tunnels_page, None, &label, tip, None);
+                    if resp.clicked() {
                         self.show_tunnels();
                     }
                 }
@@ -1309,8 +1353,6 @@ impl OxyApp {
                         ConnState::Connecting => Color32::from_rgb(230, 170, 40),
                         ConnState::Disconnected(_) => Color32::from_rgb(200, 70, 70),
                     };
-                    ui.separator();
-                    status_dot(ui, color);
                     let mut title = t.title();
                     let n = t.transfers.active_count();
                     if n > 0 {
@@ -1319,12 +1361,13 @@ impl OxyApp {
                     if !t.prompts.is_empty() {
                         title.push_str(" ❗");
                     }
-                    let resp = ui.selectable_label(self.active == Some(i), title).on_hover_text(t.tooltip());
-                    if resp.clicked() {
-                        cmd = Some(TabCmd::Select(i));
-                    }
-                    if resp.middle_clicked() {
+                    let id = Id::new(("tab-badge", t.id));
+                    let (resp, close) =
+                        tab_badge(ui, id, self.active == Some(i), Some(color), &title, &t.tooltip(), Some("Fermer l'onglet (ou clic du milieu)"));
+                    if close || resp.middle_clicked() {
                         cmd = Some(TabCmd::Close(i));
+                    } else if resp.clicked() {
+                        cmd = Some(TabCmd::Select(i));
                     }
                     resp.context_menu(|ui| {
                         for (label, c) in [
@@ -1339,26 +1382,19 @@ impl OxyApp {
                             }
                         }
                     });
-                    if ui.small_button("🗙").on_hover_text("Fermer l'onglet (clic du milieu sur l'onglet)").clicked() {
-                        cmd = Some(TabCmd::Close(i));
-                    }
                 }
                 for (i, c) in self.consoles.iter().enumerate() {
-                    ui.separator();
-                    status_dot(ui, c.status_color());
-                    let resp = ui.selectable_label(self.active_console == Some(i), c.title()).on_hover_text(c.tooltip());
-                    if resp.clicked() {
-                        cmd = Some(TabCmd::SelectConsole(i));
-                    }
-                    if resp.middle_clicked() {
-                        cmd = Some(TabCmd::CloseConsole(i));
-                    }
                     let tip = match c {
                         Console::Serial(_) => "Fermer (le port est libéré)",
                         Console::Shell(_) => "Fermer (la session est terminée)",
                     };
-                    if ui.small_button("🗙").on_hover_text(tip).clicked() {
+                    let id = Id::new(("console-badge", i));
+                    let (resp, close) =
+                        tab_badge(ui, id, self.active_console == Some(i), Some(c.status_color()), &c.title(), &c.tooltip(), Some(tip));
+                    if close || resp.middle_clicked() {
                         cmd = Some(TabCmd::CloseConsole(i));
+                    } else if resp.clicked() {
+                        cmd = Some(TabCmd::SelectConsole(i));
                     }
                 }
             });
@@ -1467,12 +1503,39 @@ impl OxyApp {
     }
 
     fn session_view(&mut self, ui: &mut Ui, idx: usize) {
-        // Barre de l'onglet : inverser les volets, terminal, volet local.
+        // Barre de l'onglet : disposition, inverser les volets, terminal, volet local.
         let mut error = None;
+        let mut save_layout = None;
         let notify = self.notify.clone();
+        let default_layout = self.config.settings.layout();
         ui.horizontal(|ui| {
             let tab = &mut self.tabs[idx];
-            if ui.button("↔ Inverser").on_hover_text("Échange les volets gauche et droit").clicked() {
+            ui.menu_button("☰ Disposition", |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Glissez la poignée ☰ d'une fenêtre sur le bord d'une autre pour l'y accoler, au centre pour les échanger.",
+                    )
+                    .weak(),
+                );
+                ui.separator();
+                if ui
+                    .button("💾 Enregistrer comme disposition par défaut")
+                    .on_hover_text("Les nouveaux onglets de fichiers reprendront cette disposition")
+                    .clicked()
+                {
+                    save_layout = Some(tab.layout.clone());
+                    ui.close();
+                }
+                if ui.button("↺ Revenir à la disposition par défaut").clicked() {
+                    tab.layout = default_layout.clone();
+                    ui.close();
+                }
+                if ui.button("Disposition d'origine").on_hover_text("Explorateurs côte à côte, terminal à droite").clicked() {
+                    tab.layout = layout::builtin(false);
+                    ui.close();
+                }
+            });
+            if ui.button("↔ Inverser").on_hover_text("Échange le contenu des deux explorateurs").clicked() {
                 tab.swap_panes();
             }
             let comparing = tab.compare.is_some();
@@ -1511,22 +1574,14 @@ impl OxyApp {
         if let Some(e) = error {
             self.set_flash(e, true);
         }
+        if let Some(l) = save_layout {
+            self.config.settings.default_layout = Some(l);
+            self.save_config();
+            self.set_flash("Disposition enregistrée : les nouveaux onglets de fichiers la reprendront", false);
+        }
         self.compare_window(ui.ctx(), idx);
 
-        let tab = &mut self.tabs[idx];
-        if tab.term_visible && tab.term.is_some() {
-            let position = self.config.settings.terminal_position;
-            let (axis, min) = match position {
-                TermPosition::Right => (split::Axis::Horizontal, [240.0, 280.0]),
-                TermPosition::Bottom => (split::Axis::Vertical, [150.0, 110.0]),
-            };
-            let id = Id::new(("term-split", tab.id, position == TermPosition::Right));
-            let [mut files, mut term] = split::split(ui, id, axis, &mut tab.term_split, min);
-            self.files_area(&mut files, idx);
-            self.terminal_panel(&mut term, idx);
-        } else {
-            self.files_area(ui, idx);
-        }
+        self.layout_area(ui, idx);
     }
 
     /// Fenêtre de comparaison des dossiers de l'onglet, et ses actions.
@@ -1572,12 +1627,11 @@ impl OxyApp {
         }
     }
 
-    /// Les deux volets de fichiers côte à côte (ou le seul visible).
-    fn files_area(&mut self, ui: &mut Ui, idx: usize) {
-        let show_hidden = self.config.settings.show_hidden;
-        let keys_ok = self.keyboard_free && self.dialog.is_none() && self.tabs[idx].prompts.is_empty();
-        let servers = &self.config.servers;
-        let local_bookmarks = &self.config.settings.local_bookmarks;
+    /// Fenêtres de l'onglet (explorateurs, terminal) placées selon sa
+    /// disposition ; chacune a une poignée ☰ pour la déplacer.
+    fn layout_area(&mut self, ui: &mut Ui, idx: usize) {
+        use layout::Item;
+        let ctx = ui.ctx().clone();
         let tab = &mut self.tabs[idx];
         let hidden = tab.hidden_side();
         if let Some(h) = hidden
@@ -1585,32 +1639,64 @@ impl OxyApp {
         {
             tab.active_side = h.other();
         }
-        let mut out = [PaneOutput::default(), PaneOutput::default()];
-        let mut rects = [egui::Rect::NOTHING; 2];
-        match hidden {
-            Some(h) => {
-                let side = h.other();
-                rects[side.idx()] = ui.available_rect_before_wrap();
-                out[side.idx()] = pane_column(ui, tab, side, servers, local_bookmarks, show_hidden, keys_ok);
-            }
-            None => {
-                let id = Id::new(("pane-split", tab.id));
-                let [mut left, mut right] = split::split(ui, id, split::Axis::Horizontal, &mut tab.split, [220.0, 220.0]);
-                rects = [left.max_rect(), right.max_rect()];
-                out[0] = pane_column(&mut left, tab, Side::Left, servers, local_bookmarks, show_hidden, keys_ok);
-                out[1] = pane_column(&mut right, tab, Side::Right, servers, local_bookmarks, show_hidden, keys_ok);
+        let term_shown = tab.term_visible && tab.term.is_some();
+        let visible = move |it: Item| match it {
+            Item::Terminal => term_shown,
+            Item::Left => hidden != Some(Side::Left),
+            Item::Right => hidden != Some(Side::Right),
+        };
+        let mut tree = tab.layout.clone();
+        let mut leaves = Vec::new();
+        layout::place(ui, &mut tree, Id::new(("layout", tab.id)), &visible, &mut leaves);
+        // Proportions changées en glissant les séparations.
+        tab.layout = tree;
+        let rects: Vec<(Item, egui::Rect)> = leaves.iter().map(|(i, u)| (*i, u.max_rect())).collect();
+        let handles = rects.len() > 1;
+        let rect_of = |it: Item| rects.iter().find(|(i, _)| *i == it).map(|r| r.1);
+        let arrow = |from: Item, to: Item, default: &'static str| match (rect_of(from), rect_of(to)) {
+            (Some(a), Some(b)) => layout::arrow_between(a, b),
+            _ => default,
+        };
+        let arrows = [arrow(Item::Left, Item::Right, "➡"), arrow(Item::Right, Item::Left, "⬅")];
+        // Fenêtre déplacée : traitée avant que les volets ne voient le relâchement.
+        self.layout_drop(&ctx, idx, &rects);
+
+        let mut outs: Vec<(Side, PaneOutput)> = Vec::new();
+        for (item, mut leaf) in leaves {
+            match item {
+                Item::Left | Item::Right => {
+                    let side = if item == Item::Left { Side::Left } else { Side::Right };
+                    let show_hidden = self.config.settings.show_hidden;
+                    let keys_ok = self.keyboard_free && self.dialog.is_none() && self.tabs[idx].prompts.is_empty();
+                    let opts = PaneLeaf { side, arrow: arrows[side.idx()], handle: handles, show_hidden, keys_ok };
+                    let out = pane_column(
+                        &mut leaf,
+                        &mut self.tabs[idx],
+                        &opts,
+                        &self.config.servers,
+                        &self.config.settings.local_bookmarks,
+                    );
+                    outs.push((side, out));
+                }
+                Item::Terminal => self.terminal_panel(&mut leaf, idx, handles),
             }
         }
 
-        // Le volet qui reçoit un clic devient actif (raccourcis clavier).
+        let tab = &mut self.tabs[idx];
+        // La fenêtre qui reçoit un clic devient active (raccourcis clavier).
         if ui.input(|i| i.pointer.any_pressed())
             && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-            && let Some(side) = Side::BOTH.into_iter().find(|s| rects[s.idx()].contains(pos))
+            && let Some((item, _)) = rects.iter().find(|(_, r)| r.contains(pos))
         {
-            tab.active_side = side;
+            match item {
+                Item::Left => tab.active_side = Side::Left,
+                Item::Right => tab.active_side = Side::Right,
+                Item::Terminal => {}
+            }
         }
+        tab.leaf_rects = rects.clone();
 
-        for (side, o) in Side::BOTH.into_iter().zip(out) {
+        for (side, o) in outs {
             if o.reconnect {
                 self.tabs[idx].connect(side);
             }
@@ -1627,15 +1713,52 @@ impl OxyApp {
         }
     }
 
-    /// Terminal à côté des volets (à droite ou en bas).
-    fn terminal_panel(&mut self, ui: &mut Ui, idx: usize) {
-        let position = self.config.settings.terminal_position;
+    /// Fenêtre en cours de déplacement (poignée ☰) : aperçu de sa nouvelle
+    /// place, et déplacement au relâchement. Échap annule.
+    fn layout_drop(&mut self, ctx: &egui::Context, idx: usize, rects: &[(layout::Item, egui::Rect)]) {
+        let Some(drag) = DragAndDrop::payload::<layout::LayoutDrag>(ctx) else { return };
         let tab = &mut self.tabs[idx];
+        if drag.tab != tab.id {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            DragAndDrop::clear_payload(ctx);
+            return;
+        }
+        let Some(pos) = ctx.pointer_latest_pos() else { return };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("layout-drop")));
+        let color = ctx.global_style().visuals.selection.bg_fill;
+        if let Some((_, r)) = rects.iter().find(|(i, _)| *i == drag.item) {
+            painter.rect_stroke(r.shrink(2.0), 4.0, egui::Stroke::new(2.0, color), egui::StrokeKind::Inside);
+        }
+        let target = rects.iter().find(|(i, r)| *i != drag.item && r.contains(pos)).copied();
+        if let Some((item, rect)) = target {
+            let dock = layout::dock_at(rect, pos);
+            painter.rect_filled(layout::dock_preview(rect, dock), 4.0, color.gamma_multiply(0.45));
+            if ctx.input(|i| i.pointer.any_released()) {
+                tab.layout = tab.layout.moved(drag.item, item, dock);
+                DragAndDrop::clear_payload(ctx);
+            }
+        }
+    }
+
+    /// Terminal à côté des explorateurs (place choisie par la disposition).
+    fn terminal_panel(&mut self, ui: &mut Ui, idx: usize, handle: bool) {
+        let tab = &mut self.tabs[idx];
+        let position = if tab.layout.terminal_below() { TermPosition::Bottom } else { TermPosition::Right };
         let targets = tab.terminal_targets();
         let cd_dir = tab.terminal_dir();
         let current = tab.term_end;
+        let tab_id = tab.id;
         let Some(term) = tab.term.as_mut() else { return };
-        let opts = term_tab::EmbedOpts { targets: &targets, current, cd_dir, position, split: None };
+        let opts = term_tab::EmbedOpts {
+            targets: &targets,
+            current,
+            cd_dir,
+            position,
+            split: None,
+            handle: handle.then_some(tab_id),
+        };
         let source = term.id;
         let out = term.show(ui, Some(opts));
         if out.restarted {
@@ -1658,11 +1781,7 @@ impl OxyApp {
                 }
                 term_tab::EmbedAction::Close => tab.close_terminal(),
                 term_tab::EmbedAction::TogglePosition => {
-                    self.config.settings.terminal_position = match position {
-                        TermPosition::Right => TermPosition::Bottom,
-                        TermPosition::Bottom => TermPosition::Right,
-                    };
-                    self.save_config();
+                    tab.layout = tab.layout.terminal_to_edge(position == TermPosition::Right);
                 }
             }
         }
@@ -1776,18 +1895,28 @@ impl OxyApp {
                     self.open_session(p);
                 }
             }
-            DialogResult::SavePreferences { editor, timeout, check_updates, font_size, theme, restore_tabs, lanes } => {
-                self.config.settings.restore_tabs = restore_tabs;
-                self.config.settings.parallel_transfers = lanes;
-                for t in &self.tabs {
-                    t.transfers.set_lanes(lanes);
-                }
-                self.config.settings.editor = editor;
-                self.config.settings.connect_timeout_secs = timeout;
-                self.config.settings.check_updates = check_updates;
-                self.config.settings.terminal_font_size = font_size;
-                self.config.settings.terminal_theme = theme;
-                TermPrefs { font_size, theme, ..TermPrefs::get(ctx) }.set(ctx);
+            DialogResult::SavePreferences(new) => {
+                // Seuls les réglages du formulaire sont recopiés (les autres ont pu
+                // changer pendant qu'il était ouvert).
+                let c = &mut self.config.settings;
+                c.ui_theme = new.ui_theme;
+                c.ui_zoom = new.ui_zoom;
+                c.sidebar_pinned = new.sidebar_pinned;
+                c.terminal_theme = new.terminal_theme;
+                c.terminal_font_size = new.terminal_font_size;
+                c.scrollback = new.scrollback;
+                c.copy_on_select = new.copy_on_select;
+                c.remote_monitor = new.remote_monitor;
+                c.show_hidden = new.show_hidden;
+                c.conflict_policy = new.conflict_policy;
+                c.parallel_transfers = new.parallel_transfers;
+                c.default_files = new.default_files;
+                c.editor = new.editor.clone();
+                c.logs_dir = new.logs_dir.clone();
+                c.connect_timeout_secs = new.connect_timeout_secs;
+                c.restore_tabs = new.restore_tabs;
+                c.check_updates = new.check_updates;
+                self.apply_settings(ctx);
                 self.save_config();
                 self.set_flash("Préférences enregistrées", false);
             }
@@ -2092,10 +2221,33 @@ impl eframe::App for OxyApp {
         flashes.extend(self.secret_results.1.try_iter());
         self.poll_key_job();
         // Zoom des terminaux au clavier : enregistré.
+        // Réglages changés hors des préférences (zoom au clavier, 📊, menu
+        // Affichage) : enregistrés.
         let prefs = TermPrefs::get(ctx);
-        if prefs.font_size != self.config.settings.terminal_font_size || prefs.monitor != self.config.settings.remote_monitor {
-            self.config.settings.terminal_font_size = prefs.font_size;
-            self.config.settings.remote_monitor = prefs.monitor;
+        // Thème et taille : seulement s'ils ont changé depuis l'image précédente
+        // (une taille réglée dans les préférences ne s'applique qu'à l'image
+        // suivante : la comparer au réglage la déferait).
+        let theme_pref = ctx.options(|o| o.theme_preference);
+        let zoom = ctx.zoom_factor();
+        let theme_changed = theme_pref != self.seen_theme;
+        let zoom_changed = (zoom - self.seen_zoom).abs() > 0.001;
+        self.seen_theme = theme_pref;
+        self.seen_zoom = zoom;
+        let s = &self.config.settings;
+        if prefs.font_size != s.terminal_font_size || prefs.monitor != s.remote_monitor || theme_changed || zoom_changed {
+            let s = &mut self.config.settings;
+            s.terminal_font_size = prefs.font_size;
+            s.remote_monitor = prefs.monitor;
+            if theme_changed {
+                s.ui_theme = match theme_pref {
+                    egui::ThemePreference::System => crate::config::UiTheme::System,
+                    egui::ThemePreference::Dark => crate::config::UiTheme::Dark,
+                    egui::ThemePreference::Light => crate::config::UiTheme::Light,
+                };
+            }
+            if zoom_changed {
+                s.ui_zoom = zoom;
+            }
             self.save_config();
         }
         // Pas de vérification automatique pendant une capture d'écran de débogage.
@@ -2201,7 +2353,7 @@ impl eframe::App for OxyApp {
 
         // Liste de gauche, ou bandeau d'icônes quand elle est repliée.
         let collapsed = egui::Panel::left("servers-collapsed").resizable(true).exact_size(SIDEBAR_STRIP);
-        let expanded = egui::Panel::left("servers").resizable(true).default_size(240.0).size_range(200.0..=450.0);
+        let expanded = egui::Panel::left("servers").resizable(true).default_size(300.0).size_range(200.0..=500.0);
         let was = self.sidebar_open;
         let mut open = was;
         egui::Panel::show_switched(ui, &mut open, collapsed, expanded, |ui, expanded| {
@@ -2302,6 +2454,59 @@ fn switch_menu_on_hover(ui: &Ui, buttons: &[egui::Response]) {
     }
 }
 
+/// Onglet en forme de badge : pastille d'état, titre et croix de fermeture
+/// ensemble. Renvoie la réponse du titre (clic, clic du milieu, menu) et si
+/// la croix a été cliquée.
+fn tab_badge(
+    ui: &mut Ui,
+    id: Id,
+    selected: bool,
+    color: Option<Color32>,
+    title: &str,
+    tip: &str,
+    close_tip: Option<&str>,
+) -> (egui::Response, bool) {
+    // Survol : d'après la place du badge à l'image précédente.
+    let prev: Option<egui::Rect> = ui.ctx().data(|d| d.get_temp(id));
+    let hovered = prev.is_some_and(|r| ui.rect_contains_pointer(r));
+    let v = ui.visuals();
+    let fill = if selected {
+        v.selection.bg_fill
+    } else if hovered {
+        v.widgets.hovered.weak_bg_fill
+    } else {
+        v.widgets.inactive.weak_bg_fill
+    };
+    let text = if selected { v.selection.stroke.color } else { v.text_color() };
+    let mut close = false;
+    let mut title_resp = None;
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(6)
+        .inner_margin(egui::Margin { left: 8, right: if close_tip.is_some() { 3 } else { 8 }, top: 3, bottom: 3 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // Même hauteur avec ou sans croix.
+                ui.set_min_height(18.0);
+                if let Some(color) = color {
+                    status_dot(ui, color);
+                }
+                title_resp =
+                    Some(ui.add(egui::Label::new(RichText::new(title).color(text)).selectable(false).sense(egui::Sense::click())));
+                if let Some(close_tip) = close_tip {
+                    let x = ui
+                        .add(egui::Button::new(RichText::new("🗙").size(12.0).color(text)).frame(false).min_size(egui::vec2(18.0, 18.0)))
+                        .on_hover_text(close_tip);
+                    close = x.clicked();
+                }
+            });
+        });
+    ui.ctx().data_mut(|d| d.insert_temp(id, frame.response.rect));
+    let resp = title_resp.expect("titre de l'onglet").on_hover_text(tip);
+    (resp, close)
+}
+
 /// Pastille de couleur (dessinée : le glyphe « ● » ne s'affiche pas avec les polices par défaut).
 fn log_view(ui: &mut Ui, log: &[LogLine]) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
@@ -2341,15 +2546,25 @@ struct PaneOutput {
 
 /// Un volet complet : en-tête (choix local / serveur, état de la connexion)
 /// puis la liste des fichiers.
+/// Réglages d'affichage d'un explorateur dans la disposition.
+struct PaneLeaf {
+    side: Side,
+    /// Flèche vers l'autre explorateur.
+    arrow: &'static str,
+    /// Poignée ☰ (plusieurs fenêtres affichées).
+    handle: bool,
+    show_hidden: bool,
+    keys_ok: bool,
+}
+
 fn pane_column(
     ui: &mut Ui,
     tab: &mut SessionTab,
-    side: Side,
+    leaf: &PaneLeaf,
     servers: &[ServerProfile],
     local_bookmarks: &[String],
-    show_hidden: bool,
-    keys_ok: bool,
 ) -> PaneOutput {
+    let PaneLeaf { side, arrow, handle, show_hidden, keys_ok } = *leaf;
     let (verb, mut tip, can_transfer) = tab.transfer_ui(side);
     if tab.hidden_side() == Some(side.other()) {
         let dest = tab.pane(side.other()).view.path.display().to_string();
@@ -2363,11 +2578,15 @@ fn pane_column(
         None => Some(local_bookmarks),
         Some(r) => servers.iter().find(|p| p.id == r.profile.id && p.id != 0).map(|p| p.bookmarks.as_slice()),
     };
-    let opts = PaneOpts { tab: tab_id, enabled, can_transfer, verb, transfer_tip: &tip, show_hidden, active, bookmarks };
+    let opts = PaneOpts { tab: tab_id, enabled, can_transfer, verb, transfer_tip: &tip, show_hidden, active, bookmarks, arrow };
     let mut out = PaneOutput::default();
     let (location, reconnect) = (&mut out.location, &mut out.reconnect);
     let remote = slot.remote.as_ref();
     out.actions = pane::show_pane(ui, &mut slot.view, &opts, |ui| {
+        if handle {
+            let item = if side == Side::Left { layout::Item::Left } else { layout::Item::Right };
+            layout::handle(ui, layout::LayoutDrag { tab: tab_id, item });
+        }
         location_header(ui, tab_id, side, remote, servers, location, reconnect);
     });
     out
@@ -2399,7 +2618,8 @@ fn location_header(
         None => "💻 Local".to_string(),
         Some(r) => format!("🖧 {}", r.profile.display_name()),
     };
-    let mut sorted: Vec<&ServerProfile> = servers.iter().collect();
+    // Serveurs sans explorateur de fichiers : pas proposés dans un volet.
+    let mut sorted: Vec<&ServerProfile> = servers.iter().filter(|s| s.files != crate::config::FileProtocol::None).collect();
     sorted.sort_by(|a, b| {
         a.group.cmp(&b.group).then_with(|| fsentry::natural_cmp(&a.display_name(), &b.display_name()))
     });
@@ -2552,6 +2772,7 @@ mod tests {
             include_str!("home.rs"),
             include_str!("keys.rs"),
             include_str!("palette.rs"),
+            include_str!("layout.rs"),
             include_str!("pane.rs"),
             include_str!("plot.rs"),
             include_str!("serial_tab.rs"),
@@ -2602,8 +2823,16 @@ mod tests {
     #[test]
     fn sidebar_collapses_on_click_and_on_new_tab() {
         use eframe::App;
+        /// Dossier du test, supprimé même si le test échoue.
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("oxyterm-sidebar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
         let config = dir.join("config.toml");
         // Configuration jetable (jamais celle de l'utilisateur), sans recherche de mise à jour.
         // Serveur injoignable (port 1 : refus immédiat, aucune clé d'hôte lue ni écrite).
@@ -2649,11 +2878,22 @@ mod tests {
         }
         assert!(app.sidebar_open);
         assert!(width("servers") > 150.0, "liste dépliée : {}", width("servers"));
+        // Ctrl+= ne change pas la taille de toute l'interface (réservé au texte des terminaux).
+        let zoom_key = Event::Key {
+            key: egui::Key::Equals,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(&mut app, vec![zoom_key]);
+        frame(&mut app, vec![]);
+        assert_eq!(ctx.zoom_factor(), 1.0, "zoom de l'interface au clavier désactivé");
 
         // Clic sur « « » (en haut à droite de la liste) : cherché de la droite vers la gauche.
         let rect = egui::containers::panel::PanelState::load(&ctx, Id::new("servers")).unwrap().outer_rect;
         let mut x = rect.right() - 4.0;
-        while app.sidebar_open && x > rect.right() - 30.0 {
+        while app.sidebar_open && x > rect.right() - 50.0 {
             for ev in click(Pos2::new(x, rect.top() + 14.0)) {
                 frame(&mut app, ev);
             }
@@ -2717,7 +2957,110 @@ mod tests {
         }
         assert!(app.sidebar_open, "fixée, elle reste ouverte");
         assert!(width("servers") > 150.0);
-        let _ = std::fs::remove_dir_all(&dir);
+
+        // Disposition : la poignée ☰ du second explorateur glissée sur le bas du
+        // premier les met l'un au-dessus de l'autre.
+        {
+            use layout::{Item, Node};
+            app.config.settings.sidebar_pinned = true;
+            app.open_tab(None, None);
+            for _ in 0..5 {
+                frame(&mut app, vec![]);
+            }
+            let rect = |app: &OxyApp, it: Item| {
+                let tab = app.tabs.last().unwrap();
+                tab.leaf_rects.iter().find(|(i, _)| *i == it).map(|r| r.1).expect("fenêtre affichée")
+            };
+            let (left, right) = (rect(&app, Item::Left), rect(&app, Item::Right));
+            assert!(right.left() >= left.right(), "au départ, côte à côte");
+            let grip = Pos2::new(right.left() + 10.0, right.top() + 12.0);
+            let target = Pos2::new(left.center().x, left.bottom() - 15.0);
+            let b = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(&mut app, vec![Event::PointerMoved(grip)]);
+            frame(&mut app, vec![b(grip, true)]);
+            for k in 1..=10 {
+                let p = grip + (target - grip) * (k as f32 / 10.0);
+                frame(&mut app, vec![Event::PointerMoved(p)]);
+            }
+            frame(&mut app, vec![b(target, false)]);
+            frame(&mut app, vec![]);
+            let tab = app.tabs.last().unwrap();
+            let explorers = tab.layout.without(Item::Terminal).unwrap();
+            assert!(
+                matches!(&explorers, Node::Split { vertical: true, a, b, .. }
+                    if **a == Node::Leaf(Item::Left) && **b == Node::Leaf(Item::Right)),
+                "disposition après le glisser : {:?}",
+                tab.layout
+            );
+            frame(&mut app, vec![]);
+            assert!(rect(&app, Item::Right).top() >= rect(&app, Item::Left).bottom() - 1.0, "l'un au-dessus de l'autre à l'écran");
+            app.config.settings.sidebar_pinned = false;
+        }
+
+        // Croix dans le badge de l'onglet : ferme l'onglet (sans le sélectionner).
+        // Le dernier fermé, la liste réapparaît.
+        app.config.settings.sidebar_pinned = false;
+        app.sidebar_open = false;
+        frame(&mut app, vec![]);
+        while let Some(t) = app.tabs.first() {
+            let n = app.tabs.len();
+            let badge: Rect = ctx.data(|d| d.get_temp(Id::new(("tab-badge", t.id)))).expect("badge affiché");
+            for ev in click(Pos2::new(badge.right() - 12.0, badge.center().y)) {
+                frame(&mut app, ev);
+            }
+            assert_eq!(app.tabs.len(), n - 1, "la croix du badge ferme l'onglet");
+            if !app.tabs.is_empty() {
+                assert!(!app.sidebar_open, "il reste un onglet : la liste reste repliée");
+            }
+        }
+        assert!(app.sidebar_open, "plus aucun onglet : la liste réapparaît");
+        for _ in 0..10 {
+            frame(&mut app, vec![]);
+        }
+        assert!(width("servers") > 150.0);
+
+        // Lancement qui rouvre des onglets : la liste est ouverte quand même.
+        let config2 = dir.join("config2.toml");
+        std::fs::write(
+            &config2,
+            "[settings]\ncheck_updates = false\nrestore_tabs = true\n\n[[open_tab]]\nkind = \"files\"\nactive = true\n",
+        )
+        .unwrap();
+        unsafe { std::env::set_var("OXYTERM_CONFIG", &config2) };
+        let app2 = OxyApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+        assert_eq!(app2.tabs.len(), 1, "onglet rouvert");
+        assert!(app2.sidebar_open, "liste ouverte au lancement");
+
+        // Préférences appliquées sans redémarrer : thème, taille de
+        // l'interface, terminaux, dossier des journaux ; et enregistrées.
+        let ctx2 = egui::Context::default();
+        let mut app2 = OxyApp::new(&eframe::CreationContext::_new_kittest(ctx2.clone()));
+        let s = &mut app2.config.settings;
+        s.ui_theme = crate::config::UiTheme::Light;
+        s.ui_zoom = 1.25;
+        s.scrollback = 2_000;
+        s.copy_on_select = true;
+        s.logs_dir = dir.join("journaux").display().to_string();
+        app2.apply_settings(&ctx2);
+        assert_eq!(ctx2.options(|o| o.theme_preference), egui::ThemePreference::Light);
+        let prefs = TermPrefs::get(&ctx2);
+        assert_eq!((prefs.scrollback, prefs.copy_on_select), (2_000, true));
+        assert_eq!(terminal::logs_dir(&ctx2), dir.join("journaux"));
+        app2.save_config();
+        let mut fr2 = eframe::Frame::_new_kittest();
+        // La taille ne s'applique qu'à l'image suivante : elle ne doit pas être
+        // défaite entre-temps.
+        for _ in 0..3 {
+            let _ = ctx2.run_ui(RawInput::default(), |ui| {
+                app2.logic(ui.ctx(), &mut fr2);
+                app2.ui(ui, &mut fr2);
+            });
+        }
+        assert_eq!(ctx2.zoom_factor(), 1.25);
+        assert_eq!(app2.config.settings.ui_zoom, 1.25, "pas défait par la synchronisation");
+        assert_eq!(app2.config.settings.ui_theme, crate::config::UiTheme::Light);
+        let saved = Config::load(&config2).unwrap();
+        assert_eq!((saved.settings.ui_zoom, saved.settings.ui_theme), (1.25, crate::config::UiTheme::Light));
     }
 
     #[test]

@@ -74,7 +74,7 @@ fn created_key_is_installed_then_used_alone() {
     // Fichier sans saut de ligne final : la clé va sur une nouvelle ligne.
     fs::write(&authorized, before.trim_end()).unwrap();
     let conn = ssh::connect(&params(&server, "client_key", &known_hosts), &AuthCache::default(), &prompter).unwrap();
-    assert!(keys::install(&conn.sftp, &authorized, &key.public_line).unwrap());
+    assert!(keys::install(&conn.fs, &authorized, &key.public_line).unwrap());
     let fixed = fs::read_to_string(&authorized).unwrap();
     assert_eq!(fixed, format!("{}\n{}\n", before.trim_end(), key.public_line));
 

@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use ssh2::{FileStat, OpenFlags, OpenType, Sftp};
 
 use crate::config::ConflictPolicy;
 use crate::prompt::{ConflictChoice, ConflictInfo, NoPrompt, PromptKind, PromptReply, Prompter};
+use crate::remote::{Meta, RemoteFs, RemoteWriter};
 use crate::session::{EventPrompter, Notify, SessionEvent};
 use crate::ssh::{self, AuthCache, ConnectParams, Connection};
 
@@ -30,7 +30,6 @@ pub const DEFAULT_LANES: usize = 4;
 pub const MAX_LANES: usize = 8;
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
-const S_IFDIR: u32 = 0o040000;
 
 static NEXT_END_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -468,7 +467,7 @@ fn worker(rx: Receiver<Arc<TransferJob>>, ctx: WorkerCtx) {
         // En cas d'échec, vérifie que les connexions sont toujours utilisables.
         if matches!(final_state, JobState::Failed(_)) {
             for end in [&job.src, &job.dst] {
-                if pool.get(&end.id).is_some_and(|c| c.sftp.realpath(Path::new(".")).is_err())
+                if pool.get(&end.id).is_some_and(|c| !c.fs.alive())
                     && let Some(c) = pool.remove(&end.id)
                 {
                     close(c);
@@ -492,7 +491,7 @@ fn worker(rx: Receiver<Arc<TransferJob>>, ctx: WorkerCtx) {
 #[derive(Clone, Copy)]
 enum Fs<'a> {
     Local,
-    Remote(&'a Sftp),
+    Remote(&'a RemoteFs),
 }
 
 impl<'a> Fs<'a> {
@@ -500,7 +499,7 @@ impl<'a> Fs<'a> {
     fn of(end: &TransferEnd, pool: &'a Pool) -> Option<Self> {
         match &end.remote {
             None => Some(Fs::Local),
-            Some(_) => pool.get(&end.id).map(|c| Fs::Remote(&c.sftp)),
+            Some(_) => pool.get(&end.id).map(|c| Fs::Remote(&c.fs)),
         }
     }
 }
@@ -553,7 +552,7 @@ struct Lane {
 impl Lane {
     fn fs(c: &Option<Connection>) -> Fs<'_> {
         match c {
-            Some(c) => Fs::Remote(&c.sftp),
+            Some(c) => Fs::Remote(&c.fs),
             None => Fs::Local,
         }
     }
@@ -585,7 +584,7 @@ impl<'a> JobRun<'a> {
     fn connections_alive(&self) -> bool {
         [self.src, self.dst].iter().all(|fs| match fs {
             Fs::Local => true,
-            Fs::Remote(sftp) => sftp.realpath(Path::new(".")).is_ok(),
+            Fs::Remote(fs) => fs.alive(),
         })
     }
 
@@ -660,13 +659,15 @@ impl<'a> JobRun<'a> {
             }
             let res = match self.src {
                 Fs::Local => self.scan_local(&item.src, dst, &mut ops, true),
-                Fs::Remote(sftp) => match sftp.stat(&item.src) {
-                    Ok(st) => self.scan_remote(sftp, &item.src, &st, dst, &mut ops, true),
-                    Err(e) if ssh::is_connection_error(&e) => {
-                        return Err(JobError::Fatal(format!("Connexion perdue : {}", ssh::describe(&e))));
+                Fs::Remote(rfs) => match rfs.stat(&item.src) {
+                    Ok(Some(meta)) => self.scan_remote(rfs, &item.src, meta, dst, &mut ops, true),
+                    Ok(None) => {
+                        self.record_error(format!("{} : introuvable", item.src.display()));
+                        Ok(())
                     }
+                    Err(e) if e.lost => return Err(JobError::Fatal(format!("Connexion perdue : {e}"))),
                     Err(e) => {
-                        self.record_error(format!("{} : {}", item.src.display(), ssh::describe(&e)));
+                        self.record_error(format!("{} : {e}", item.src.display()));
                         Ok(())
                     }
                 },
@@ -879,50 +880,36 @@ impl<'a> JobRun<'a> {
         Ok(())
     }
 
-    fn scan_remote(&mut self, sftp: &Sftp, src: &Path, st: &FileStat, dst: PathBuf, ops: &mut Vec<Op>, top: bool) -> Result<(), JobError> {
+    /// `meta` : description de `src` (liens suivis pour le type et la taille).
+    fn scan_remote(&mut self, rfs: &RemoteFs, src: &Path, meta: Meta, dst: PathBuf, ops: &mut Vec<Op>, top: bool) -> Result<(), JobError> {
         self.check_cancel()?;
-        let mut st = st.clone();
-        let is_link = st.perm.is_some_and(|p| p & S_IFMT == S_IFLNK);
-        if is_link {
-            match sftp.stat(src) {
-                Ok(t) => st = t,
-                Err(_) => {
-                    self.record_error(format!("{} : lien symbolique cassé, ignoré", src.display()));
-                    return Ok(());
-                }
-            }
-        }
-        let is_dir = st.perm.is_some_and(|p| p & S_IFMT == S_IFDIR);
-        if is_dir {
-            if is_link && !top {
+        if meta.is_dir {
+            if meta.is_link && !top {
                 self.record_error(format!("{} : lien vers un dossier, ignoré (évite les boucles)", src.display()));
                 return Ok(());
             }
             ops.push(Op::Dir(dst.clone()));
-            let mut children = match sftp.readdir(src) {
+            let mut children = match rfs.list(src) {
                 Ok(c) => c,
-                Err(e) if ssh::is_connection_error(&e) => {
-                    return Err(JobError::Fatal(format!("Connexion perdue : {}", ssh::describe(&e))));
-                }
+                Err(e) if e.lost => return Err(JobError::Fatal(format!("Connexion perdue : {e}"))),
                 Err(e) => {
-                    self.record_error(format!("{} : {}", src.display(), ssh::describe(&e)));
+                    self.record_error(format!("{} : {e}", src.display()));
                     return Ok(());
                 }
             };
-            children.sort_by(|a, b| a.0.cmp(&b.0));
-            for (child, cst) in children {
-                if let Some(name) = child.file_name() {
-                    let d = dst.join(name);
-                    self.scan_remote(sftp, &child, &cst, d, ops, false)?;
-                }
+            children.sort_by(|a, b| a.path.cmp(&b.path));
+            for child in children {
+                let d = dst.join(&child.name);
+                self.scan_remote(rfs, &child.path, Meta::of(&child), d, ops, false)?;
             }
-        } else if st.perm.is_none_or(|p| p & S_IFMT == 0o100000) {
+        } else if meta.is_regular() {
             ops.push(Op::File {
                 src: src.to_path_buf(),
                 dst,
-                size: st.size.unwrap_or(0),
-                mtime: st.mtime.map(|m| m as i64),
-                mode: st.perm,
+                size: meta.size,
+                mtime: meta.mtime,
+                // Droits du fichier (pas du lien qui y mène).
+                mode: meta.mode.filter(|m| m & S_IFMT != S_IFLNK),
             });
         } else {
             self.record_error(format!("{} : fichier spécial ignoré", src.display()));
@@ -934,12 +921,11 @@ impl<'a> JobRun<'a> {
 
     fn ensure_dir(&mut self, dir: &Path) -> Result<(), String> {
         match self.dst {
-            Fs::Remote(sftp) => match sftp.stat(dir) {
-                Ok(st) if st.is_dir() => Ok(()),
-                Ok(_) => Err(format!("{} : existe déjà et n'est pas un dossier", dir.display())),
-                Err(_) => sftp
-                    .mkdir(dir, 0o755)
-                    .map_err(|e| format!("Création de {} : {}", dir.display(), ssh::describe(&e))),
+            Fs::Remote(rfs) => match rfs.stat(dir) {
+                Ok(Some(m)) if m.is_dir => Ok(()),
+                Ok(Some(_)) => Err(format!("{} : existe déjà et n'est pas un dossier", dir.display())),
+                Ok(None) => rfs.mkdir(dir, 0o755).map_err(|e| format!("Création de {} : {e}", dir.display())),
+                Err(e) => Err(format!("{} : {e}", dir.display())),
             },
             Fs::Local => fs::create_dir_all(dir).map_err(|e| format!("Création de {} : {e}", dir.display())),
         }
@@ -1012,7 +998,7 @@ impl<'a> JobRun<'a> {
     fn put_file(
         &mut self,
         from: Fs<'a>,
-        sftp: &'a Sftp,
+        rfs: &'a RemoteFs,
         src: &Path,
         dst: &Path,
         size: u64,
@@ -1021,11 +1007,11 @@ impl<'a> JobRun<'a> {
     ) -> Result<bool, FileError> {
         // Droits du fichier distant existant, s'il y en a un à remplacer.
         let mut existing_perm: Option<Option<u32>> = None;
-        if let Ok(st) = sftp.stat(dst) {
-            if st.is_dir() {
+        if let Ok(Some(st)) = rfs.stat(dst) {
+            if st.is_dir {
                 return Err(FileError::Skip(format!("{} : la destination est un dossier", dst.display())));
             }
-            let info = self.conflict_info(dst, size, mtime, st.size.unwrap_or(0), st.mtime.map(|m| m as i64));
+            let info = self.conflict_info(dst, size, mtime, st.size, st.mtime);
             match self.decide(info) {
                 Decision::Write => {}
                 Decision::Skip => return Ok(false),
@@ -1034,7 +1020,7 @@ impl<'a> JobRun<'a> {
                     return Err(FileError::Cancelled);
                 }
             }
-            existing_perm = Some(st.perm);
+            existing_perm = Some(st.mode);
         }
         // Pour remplacer un fichier, on écrit d'abord dans un fichier temporaire :
         // une annulation ou une erreur laisse l'original intact.
@@ -1053,17 +1039,13 @@ impl<'a> JobRun<'a> {
 
         let mut reader: Box<dyn Read + 'a> = match from {
             Fs::Local => Box::new(fs::File::open(src).map_err(|e| FileError::Skip(format!("{} : {e}", src.display())))?),
-            Fs::Remote(s) => Box::new(
-                s.open(src)
-                    .map_err(|e| FileError::Skip(format!("{} : {}", src.display(), ssh::describe(&e))))?,
-            ),
+            Fs::Remote(s) => s.open_read(src, 0).map_err(|e| FileError::Skip(format!("{} : {e}", src.display())))?.0,
         };
-        let mut remote = sftp
-            .open_mode(&target, OpenFlags::WRITE | OpenFlags::TRUNCATE, (perm & 0o777) as i32, OpenType::File)
-            .map_err(|e| FileError::Skip(format!("{} : {}", target.display(), ssh::describe(&e))))?;
-        let abort = |remote: ssh2::File, msg: Option<String>| {
+        let mut remote =
+            rfs.create(&target, perm, size, mtime).map_err(|e| FileError::Skip(format!("{} : {e}", target.display())))?;
+        let abort = |remote: RemoteWriter, msg: Option<String>| {
             drop(remote);
-            let _ = sftp.unlink(&target);
+            let _ = rfs.unlink(&target);
             match msg {
                 Some(m) => FileError::Skip(m),
                 None => FileError::Cancelled,
@@ -1085,37 +1067,23 @@ impl<'a> JobRun<'a> {
             }
             self.add_bytes(n as u64);
         }
-        if let Err(e) = remote.close() {
-            return Err(abort(remote, Some(format!("Fermeture de {} : {}", dst.display(), ssh::describe(&e)))));
+        drop(reader);
+        if let Err(e) = remote.finish() {
+            let _ = rfs.unlink(&target);
+            return Err(FileError::Skip(format!("Fermeture de {} : {e}", dst.display())));
         }
-        drop(remote);
-        if replacing {
-            // SFTP v3 (OpenSSH) refuse de renommer par-dessus un fichier existant.
-            let _ = sftp.unlink(dst);
-            if let Err(e) = sftp.rename(&target, dst, None) {
-                return Err(FileError::Skip(format!(
-                    "{} : remplacement impossible ({}) ; le contenu envoyé est dans {}",
-                    dst.display(),
-                    ssh::describe(&e),
-                    target.display()
-                )));
-            }
+        if replacing && let Err(e) = rfs.replace(&target, dst) {
+            return Err(FileError::Skip(format!(
+                "{} : remplacement impossible ({e}) ; le contenu envoyé est dans {}",
+                dst.display(),
+                target.display()
+            )));
         }
-        let _ = sftp.setstat(
-            dst,
-            FileStat {
-                size: None,
-                uid: None,
-                gid: None,
-                perm: Some(perm),
-                atime: mtime.filter(|t| *t >= 0).map(|t| t as u64),
-                mtime: mtime.filter(|t| *t >= 0).map(|t| t as u64),
-            },
-        );
+        rfs.set_meta(dst, perm, mtime);
         if self.job.mode != ConflictMode::Policy
-            && let Ok(st) = sftp.stat(dst)
+            && let Ok(Some(st)) = rfs.stat(dst)
         {
-            self.job.lock().remote_stamp = Some((st.size.unwrap_or(0), st.mtime.map(|m| m as i64)));
+            self.job.lock().remote_stamp = Some((st.size, st.mtime));
         }
         Ok(true)
     }
@@ -1123,7 +1091,7 @@ impl<'a> JobRun<'a> {
     #[allow(clippy::too_many_arguments)]
     fn download_file(
         &mut self,
-        sftp: &Sftp,
+        rfs: &RemoteFs,
         src: &Path,
         dst: &Path,
         size: u64,
@@ -1146,18 +1114,15 @@ impl<'a> JobRun<'a> {
         }
         let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let part = dst.with_file_name(format!(".{name}.oxyterm-part"));
-        let mut remote = sftp
-            .open(src)
-            .map_err(|e| FileError::Skip(format!("{} : {}", src.display(), ssh::describe(&e))))?;
         // Début déjà téléchargé par une tentative interrompue : on continue
-        // après lui.
+        // après lui (SFTP ; SCP repart du début).
         let resume = fs::metadata(&part).ok().and_then(|m| resume_offset(m.len(), crate::sys::mtime(&m), size, mtime));
-        let opened = match resume {
-            Some(offset) => remote
-                .seek(SeekFrom::Start(offset))
-                .and_then(|_| fs::OpenOptions::new().append(true).open(&part))
-                .map(|f| (f, offset)),
-            None => fs::File::create(&part).map(|f| (f, 0)),
+        let (mut remote, start) = rfs
+            .open_read(src, resume.unwrap_or(0))
+            .map_err(|e| FileError::Skip(format!("{} : {e}", src.display())))?;
+        let opened = match start {
+            0 => fs::File::create(&part).map(|f| (f, 0)),
+            offset => fs::OpenOptions::new().append(true).open(&part).map(|f| (f, offset)),
         };
         let (mut local, offset) = opened.map_err(|e| FileError::Skip(format!("{} : {e}", part.display())))?;
         if offset > 0 {

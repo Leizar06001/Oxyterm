@@ -69,6 +69,37 @@ impl ConflictPolicy {
     }
 }
 
+/// Accès aux fichiers d'un serveur (comme le « type d'explorateur SSH » de
+/// MobaXterm).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FileProtocol {
+    /// Sous-système SFTP de SSH (recommandé).
+    #[default]
+    Sftp,
+    /// Protocole scp et commandes du shell : serveurs sans SFTP (routeurs,
+    /// OpenWrt / dropbear, systèmes embarqués).
+    Scp,
+    /// Pas d'explorateur de fichiers : terminal seulement.
+    None,
+}
+
+impl FileProtocol {
+    pub const ALL: [FileProtocol; 3] = [FileProtocol::Sftp, FileProtocol::Scp, FileProtocol::None];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FileProtocol::Sftp => "SFTP (recommandé)",
+            FileProtocol::Scp => "SCP (serveurs sans SFTP : routeurs, OpenWrt…)",
+            FileProtocol::None => "Aucun (terminal seulement)",
+        }
+    }
+
+    pub fn is_sftp(&self) -> bool {
+        *self == FileProtocol::Sftp
+    }
+}
+
 fn default_port() -> u16 {
     22
 }
@@ -104,6 +135,9 @@ pub struct ServerProfile {
     /// Transférer l'agent SSH local au terminal (`ssh -A`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_agent: bool,
+    /// Accès aux fichiers : SFTP, SCP ou aucun.
+    #[serde(default, skip_serializing_if = "FileProtocol::is_sftp")]
+    pub files: FileProtocol,
     /// Serveur de rebond résolu d'après `jump` (voir [`Config::resolve_jumps`]) :
     /// les connexions l'utilisent sans avoir besoin de la configuration.
     #[serde(skip)]
@@ -129,6 +163,7 @@ impl ServerProfile {
             bookmarks: Vec::new(),
             jump: None,
             forward_agent: false,
+            files: FileProtocol::Sftp,
             jump_via: None,
             jump_alias: None,
         }
@@ -254,7 +289,52 @@ pub struct Settings {
     pub remote_monitor: bool,
     /// Fichiers transférés en même temps (une connexion chacun).
     pub parallel_transfers: usize,
+    /// Disposition des fenêtres des nouveaux onglets de fichiers (absente :
+    /// explorateurs côte à côte, terminal selon `terminal_position`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_layout: Option<crate::ui::layout::Node>,
+    /// Thème de l'interface.
+    pub ui_theme: UiTheme,
+    /// Taille de l'interface (1.0 = 100 %).
+    pub ui_zoom: f32,
+    /// Lignes d'historique des terminaux.
+    pub scrollback: usize,
+    /// Copier la sélection d'un terminal dès qu'elle est faite.
+    pub copy_on_select: bool,
+    /// Explorateur de fichiers proposé pour un nouveau serveur.
+    pub default_files: FileProtocol,
+    /// Dossier des journaux (vide : `~/oxyterm-logs`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub logs_dir: String,
 }
+
+/// Thème de l'interface.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    /// Celui du système.
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl UiTheme {
+    pub const ALL: [UiTheme; 3] = [UiTheme::System, UiTheme::Dark, UiTheme::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiTheme::System => "Celui du système",
+            UiTheme::Dark => "Sombre",
+            UiTheme::Light => "Clair",
+        }
+    }
+}
+
+/// Bornes de la taille de l'interface.
+pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.7..=2.0;
+/// Bornes de l'historique des terminaux.
+pub const SCROLLBACK_RANGE: std::ops::RangeInclusive<usize> = 1_000..=200_000;
 
 /// Jeu de couleurs des terminaux.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -312,11 +392,32 @@ impl Default for Settings {
             sidebar_pinned: false,
             remote_monitor: true,
             parallel_transfers: crate::transfer::DEFAULT_LANES,
+            default_layout: None,
+            ui_theme: UiTheme::System,
+            ui_zoom: 1.0,
+            scrollback: 10_000,
+            copy_on_select: false,
+            default_files: FileProtocol::Sftp,
+            logs_dir: String::new(),
         }
     }
 }
 
 impl Settings {
+    /// Disposition des nouveaux onglets : celle enregistrée si elle est
+    /// valable, sinon celle d'origine.
+    pub fn layout(&self) -> crate::ui::layout::Node {
+        self.default_layout
+            .clone()
+            .and_then(|l| l.normalized())
+            .unwrap_or_else(|| crate::ui::layout::builtin(self.terminal_position == TermPosition::Bottom))
+    }
+
+    /// Dossier des journaux (sessions, ports série).
+    pub fn logs_path(&self) -> PathBuf {
+        if self.logs_dir.trim().is_empty() { home_dir().join("oxyterm-logs") } else { expand_tilde(self.logs_dir.trim()) }
+    }
+
     pub fn known_hosts_path(&self) -> PathBuf {
         self.known_hosts
             .clone()
@@ -784,6 +885,66 @@ mod tests {
         let text = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.servers, vec![p]);
+    }
+
+    #[test]
+    fn preferences_roundtrip_and_defaults() {
+        let old: Config = toml::from_str("[settings]\nshow_hidden = true\n").unwrap();
+        let s = &old.settings;
+        assert_eq!((s.ui_theme, s.ui_zoom, s.scrollback, s.copy_on_select), (UiTheme::System, 1.0, 10_000, false));
+        assert_eq!(s.default_files, FileProtocol::Sftp);
+        assert!(s.logs_path().ends_with("oxyterm-logs"));
+        let mut c = Config::default();
+        c.settings.ui_theme = UiTheme::Light;
+        c.settings.ui_zoom = 1.25;
+        c.settings.scrollback = 50_000;
+        c.settings.copy_on_select = true;
+        c.settings.default_files = FileProtocol::Scp;
+        c.settings.logs_dir = "~/journaux".into();
+        let mut p = ServerProfile::new(1);
+        p.host = "routeur".into();
+        p.files = FileProtocol::None;
+        c.servers.push(p);
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.settings.ui_theme, UiTheme::Light);
+        assert_eq!(back.settings.ui_zoom, 1.25);
+        assert_eq!(back.settings.scrollback, 50_000);
+        assert!(back.settings.copy_on_select);
+        assert_eq!(back.settings.default_files, FileProtocol::Scp);
+        assert_eq!(back.settings.logs_path(), home_dir().join("journaux"));
+        assert_eq!(back.servers[0].files, FileProtocol::None);
+        // SFTP (le défaut) n'est pas écrit dans la fiche d'un serveur.
+        let mut q = ServerProfile::new(2);
+        q.host = "h".into();
+        assert!(!toml::to_string(&q).unwrap().contains("files"));
+    }
+
+    /// Configuration complète avec une disposition par défaut (enum imbriqué
+    /// au milieu des réglages) : enregistrée, relue, réenregistrée.
+    #[test]
+    fn full_config_with_default_layout_saves() {
+        use crate::ui::layout::{Dock, Item, builtin};
+        let dir = std::env::temp_dir().join(format!("oxyterm-layoutcfg-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let mut c = Config::default();
+        let mut p = ServerProfile::new(1);
+        p.host = "h".into();
+        c.servers.push(p);
+        let layout = builtin(false).moved(Item::Terminal, Item::Left, Dock::Bottom);
+        c.settings.default_layout = Some(layout.clone());
+        c.settings.ui_theme = UiTheme::Dark;
+        c.settings.ui_zoom = 1.5;
+        c.settings.logs_dir = "~/j".into();
+        c.save(&path).unwrap();
+        let back = Config::load(&path).unwrap();
+        assert_eq!(back.settings.default_layout, Some(layout.clone()));
+        assert_eq!(back.settings.layout(), layout);
+        assert_eq!((back.settings.ui_theme, back.settings.ui_zoom), (UiTheme::Dark, 1.5));
+        assert_eq!(back.servers.len(), 1);
+        back.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().settings.default_layout, Some(layout));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

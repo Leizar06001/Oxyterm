@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use chrono::Local;
 use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit, Ui};
 
-use crate::config::{SerialProfile, home_dir};
+use crate::config::SerialProfile;
 use crate::serial::{self, BAUD_RATES, FlowOpt, LineEnding, ParityOpt, PortInfo, SerialCmd, SerialEvent, SerialHandle, SerialSettings};
 use crate::session::Notify;
 
@@ -280,12 +280,12 @@ impl SerialTab {
         flashes
     }
 
-    fn toggle_log(&mut self) -> (String, bool) {
+    fn toggle_log(&mut self, dir: PathBuf) -> (String, bool) {
         if let Some((path, mut w)) = self.log.take() {
             let _ = w.flush();
             return (format!("Enregistrement terminé : {}", path.display()), false);
         }
-        let dir = home_dir().join("oxyterm-logs");
+
         let name = format!("serie-{}-{}.log", self.port_name(), Local::now().format("%Y%m%d-%H%M%S"));
         let path = dir.join(name);
         match std::fs::create_dir_all(&dir).and_then(|_| File::create(&path)) {
@@ -447,10 +447,10 @@ impl SerialTab {
             let log_label = if self.log.is_some() { "⏹ Arrêter le journal" } else { "⏺ Journal" };
             let tip = match &self.log {
                 Some((p, _)) => format!("Données reçues écrites dans {}", p.display()),
-                None => "Écrit les données reçues dans un fichier de ~/oxyterm-logs".into(),
+                None => "Écrit les données reçues dans un fichier du dossier des journaux (Préférences)".into(),
             };
             if ui.button(log_label).on_hover_text(tip).clicked() {
-                out.flash = Some(self.toggle_log());
+                out.flash = Some(self.toggle_log(super::terminal::logs_dir(ui.ctx())));
             }
             if ui.button("📋 Tout copier").on_hover_text("Copie l'historique et l'écran").clicked() {
                 ui.ctx().copy_text(self.term.all_text());

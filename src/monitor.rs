@@ -163,7 +163,8 @@ fn run(params: ConnectParams, cache: Arc<AuthCache>, tx: Sender<MonitorEvent>, s
         next = Instant::now() + PERIOD;
         let mut out = String::new();
         let res = sess.channel_session().and_then(|mut ch| {
-            ch.exec(COMMAND)?;
+            // Par `sh -c` : fonctionne aussi si le shell du compte est fish ou tcsh.
+            ch.exec(&format!("sh -c {}", crate::remote::sh_quote(COMMAND)))?;
             let _ = ch.read_to_string(&mut out);
             let _ = ch.wait_close();
             Ok(())

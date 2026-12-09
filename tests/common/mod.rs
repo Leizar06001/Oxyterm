@@ -84,6 +84,11 @@ pub fn start_sshd(dir: &Path) -> Sshd {
 
 /// Comme [`start_sshd`], avec des lignes de configuration en plus.
 pub fn start_sshd_with(dir: &Path, extra: &str) -> Sshd {
+    start_sshd_opts(dir, extra, true)
+}
+
+/// `sftp` faux : serveur sans sous-système SFTP (comme dropbear sur un routeur).
+pub fn start_sshd_opts(dir: &Path, extra: &str, sftp: bool) -> Sshd {
     // Jamais le trousseau réel de l'utilisateur pendant les tests.
     oxyterm::secrets::use_memory_store();
     fs::create_dir_all(dir).unwrap();
@@ -105,7 +110,8 @@ pub fn start_sshd_with(dir: &Path, extra: &str) -> Sshd {
         "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\nPidFile {d}/sshd.pid\n\
          AuthorizedKeysFile {d}/authorized_keys\nUsePAM no\nStrictModes no\n\
          PasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n\
-         AllowUsers {user}\nSubsystem sftp internal-sftp\nLogLevel ERROR\n{extra}",
+         AllowUsers {user}\n{subsystem}LogLevel ERROR\n{extra}",
+        subsystem = if sftp { "Subsystem sftp internal-sftp\n" } else { "" },
         d = dir.display(),
         user = local_username()
     );

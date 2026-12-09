@@ -11,6 +11,7 @@ pub mod knownhosts;
 pub mod monitor;
 pub mod portable;
 pub mod prompt;
+pub mod remote;
 pub mod secrets;
 pub mod serial;
 pub mod session;

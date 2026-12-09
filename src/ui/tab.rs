@@ -152,10 +152,10 @@ pub struct SessionTab {
     /// Volet dont le serveur sert au terminal (`None` : cet ordinateur).
     pub term_end: Option<u64>,
     pub term_visible: bool,
-    /// Part de la largeur des fichiers donnée au volet gauche.
-    pub split: f32,
-    /// Part de la place donnée aux fichiers quand le terminal est affiché.
-    pub term_split: f32,
+    /// Disposition des fenêtres (explorateurs, terminal).
+    pub layout: super::layout::Node,
+    /// Place des fenêtres à l'image précédente (flèches de transfert, dépôt).
+    pub leaf_rects: Vec<(super::layout::Item, eframe::egui::Rect)>,
     /// Masquer le volet local quand le terminal est affiché (voir `hidden_side`).
     pub hide_local: bool,
     /// Ouvrir le terminal dès qu'un volet distant est connecté (il profite
@@ -206,8 +206,8 @@ impl SessionTab {
             term: None,
             term_end: None,
             term_visible: false,
-            split: 0.5,
-            term_split: 0.55,
+            layout: settings.layout(),
+            leaf_rects: Vec::new(),
             hide_local: false,
             term_on_connect: false,
             compare: None,
@@ -395,7 +395,7 @@ impl SessionTab {
     /// Rend le terminal visible ; les deux volets reprennent des largeurs égales.
     fn show_terminal(&mut self) {
         self.term_visible = true;
-        self.split = 0.5;
+        self.layout.equalize_explorers();
         if let Some(t) = &mut self.term {
             t.focus();
         }
@@ -481,8 +481,10 @@ impl SessionTab {
             self.panes[side.idx()].view.side = side;
         }
         self.active_side = self.active_side.other();
-        // Chaque volet garde sa largeur.
-        self.split = 1.0 - self.split;
+        // Chaque volet garde sa largeur (explorateurs voisins).
+        if let Some(r) = self.layout.explorers_ratio() {
+            *r = 1.0 - *r;
+        }
         let msg = format!("Volets inversés : {} | {}", self.panes[0].label(), self.panes[1].label());
         self.log(LogLevel::Info, msg);
     }
@@ -1115,10 +1117,10 @@ mod tests {
         assert_eq!(tab.hidden_side(), None, "sans terminal, les deux volets restent");
         tab.term_visible = true;
         assert_eq!(tab.hidden_side(), Some(Side::Left));
-        tab.split = 0.3;
+        *tab.layout.explorers_ratio().unwrap() = 0.3;
         tab.swap_panes();
         assert_eq!(tab.hidden_side(), Some(Side::Right), "le volet local reste masqué après inversion");
-        assert!((tab.split - 0.7).abs() < 1e-6, "chaque volet garde sa largeur");
+        assert!((*tab.layout.explorers_ratio().unwrap() - 0.7).abs() < 1e-6, "chaque volet garde sa largeur");
         // Deux volets locaux : rien à masquer.
         tab.set_location(Side::Left, None);
         assert_eq!(tab.hidden_side(), None);

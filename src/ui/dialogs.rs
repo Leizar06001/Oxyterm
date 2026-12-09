@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, Id, Key, RichText, TextEdit, Ui};
 
 use crate::config::{
-    AuthMethod, SerialProfile, ServerProfile, Settings, Snippet, TERMINAL_FONT_RANGE, TermTheme, local_username,
+    AuthMethod, FileProtocol, SerialProfile, ServerProfile, Settings, Snippet, TERMINAL_FONT_RANGE, TermTheme,
+    local_username,
 };
 use crate::fsentry::{self, FileEntry};
 use crate::prompt::{ConflictChoice, HostKeyDecision, PromptKind, PromptReply};
@@ -323,31 +324,138 @@ fn serial_form(ui: &mut Ui, f: &mut SerialForm) -> DialogResult {
     r
 }
 
-/// Formulaire des préférences.
+/// Formulaire des préférences : une copie des réglages, modifiée puis
+/// recopiée à l'enregistrement.
 pub struct PrefsForm {
-    pub editor: String,
-    pub timeout: String,
-    pub check_updates: bool,
-    pub restore_tabs: bool,
-    pub font_size: f32,
-    pub theme: TermTheme,
-    pub lanes: usize,
-    pub error: Option<String>,
+    pub s: Settings,
 }
 
 impl PrefsForm {
     pub fn new(settings: &Settings) -> Self {
-        Self {
-            editor: settings.editor.clone(),
-            timeout: settings.connect_timeout_secs.to_string(),
-            check_updates: settings.check_updates,
-            restore_tabs: settings.restore_tabs,
-            font_size: settings.terminal_font_size,
-            theme: settings.terminal_theme,
-            lanes: settings.parallel_transfers,
-            error: None,
-        }
+        Self { s: settings.clone() }
     }
+}
+
+/// Une section des préférences : titre et grille de réglages.
+fn prefs_section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    egui::CollapsingHeader::new(RichText::new(title).strong()).default_open(true).show(ui, |ui| {
+        egui::Grid::new(("prefs", title)).num_columns(2).spacing([12.0, 8.0]).show(ui, add);
+    });
+}
+
+fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
+    use crate::config::{ConflictPolicy, SCROLLBACK_RANGE, UI_ZOOM_RANGE, UiTheme};
+    ui.heading("Préférences");
+    ui.add_space(4.0);
+    let s = &mut form.s;
+    egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+        prefs_section(ui, "Interface", |ui| {
+            ui.label("Thème");
+            egui::ComboBox::from_id_salt("prefs-ui-theme").selected_text(s.ui_theme.label()).show_ui(ui, |ui| {
+                for t in UiTheme::ALL {
+                    ui.selectable_value(&mut s.ui_theme, t, t.label());
+                }
+            });
+            ui.end_row();
+            ui.label("Taille de l'interface");
+            ui.add(egui::Slider::new(&mut s.ui_zoom, UI_ZOOM_RANGE).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+            ui.end_row();
+            ui.label("Liste de gauche");
+            ui.checkbox(&mut s.sidebar_pinned, "Fixée : ne se replie pas à l'ouverture d'un onglet");
+            ui.end_row();
+        });
+        prefs_section(ui, "Terminal", |ui| {
+            ui.label("Couleurs");
+            egui::ComboBox::from_id_salt("prefs-theme").selected_text(s.terminal_theme.label()).show_ui(ui, |ui| {
+                for t in TermTheme::ALL {
+                    ui.selectable_value(&mut s.terminal_theme, t, t.label());
+                }
+            });
+            ui.end_row();
+            ui.label("Police");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut s.terminal_font_size).range(TERMINAL_FONT_RANGE).speed(0.2).suffix(" pt"));
+                ui.weak("(aussi Cmd/Ctrl + / − / 0 dans un terminal)");
+            });
+            ui.end_row();
+            ui.label("Historique");
+            ui.add(egui::DragValue::new(&mut s.scrollback).range(SCROLLBACK_RANGE).speed(500).suffix(" lignes"));
+            ui.end_row();
+            ui.label("Sélection");
+            ui.checkbox(&mut s.copy_on_select, "Copier la sélection dès qu'elle est faite (comme PuTTY)");
+            ui.end_row();
+            ui.label("Surveillance");
+            ui.checkbox(&mut s.remote_monitor, "Barre processeur / mémoire / disque sous les terminaux SSH");
+            ui.end_row();
+        });
+        prefs_section(ui, "Fichiers et transferts", |ui| {
+            ui.label("Fichiers cachés");
+            ui.checkbox(&mut s.show_hidden, "Afficher les fichiers commençant par un point");
+            ui.end_row();
+            ui.label("Si le fichier existe");
+            egui::ComboBox::from_id_salt("prefs-conflict").selected_text(s.conflict_policy.label()).width(260.0).show_ui(ui, |ui| {
+                for p in ConflictPolicy::ALL {
+                    ui.selectable_value(&mut s.conflict_policy, p, p.label());
+                }
+            });
+            ui.end_row();
+            ui.label("Transferts simultanés");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut s.parallel_transfers).range(1..=crate::transfer::MAX_LANES).suffix(" fichier(s)"));
+                ui.weak("à la fois (une connexion chacun)");
+            });
+            ui.end_row();
+            ui.label("Nouveaux serveurs");
+            egui::ComboBox::from_id_salt("prefs-files").selected_text(s.default_files.label()).width(260.0).show_ui(ui, |ui| {
+                for f in FileProtocol::ALL {
+                    ui.selectable_value(&mut s.default_files, f, f.label());
+                }
+            })
+            .response
+            .on_hover_text("Explorateur de fichiers proposé dans la fiche d'un nouveau serveur");
+            ui.end_row();
+            ui.label("Éditeur de texte");
+            ui.add(
+                TextEdit::singleline(&mut s.editor)
+                    .hint_text(format!("vide = application par défaut ({})", crate::sys::OPENER))
+                    .desired_width(300.0),
+            )
+            .on_hover_text("Commande lancée avec le fichier en argument, par exemple : code -n, gedit, kate, subl");
+            ui.end_row();
+            ui.label("Dossier des journaux");
+            ui.add(TextEdit::singleline(&mut s.logs_dir).hint_text("~/oxyterm-logs").desired_width(300.0))
+                .on_hover_text("Journaux des terminaux (⏺) et des ports série");
+            ui.end_row();
+        });
+        prefs_section(ui, "Connexion", |ui| {
+            ui.label("Délai de connexion");
+            ui.add(egui::DragValue::new(&mut s.connect_timeout_secs).range(1..=600).suffix(" s"));
+            ui.end_row();
+        });
+        prefs_section(ui, "Démarrage", |ui| {
+            ui.label("Onglets");
+            ui.checkbox(&mut s.restore_tabs, "Rouvrir les onglets ouverts à la fermeture");
+            ui.end_row();
+            ui.label("Mises à jour");
+            ui.checkbox(&mut s.check_updates, "Rechercher une nouvelle version au lancement (sur GitHub)");
+            ui.end_row();
+        });
+    });
+    ui.add_space(8.0);
+    let mut r = DialogResult::Keep;
+    ui.horizontal(|ui| {
+        if ui.button("Enregistrer").clicked() {
+            let mut s = form.s.clone();
+            s.terminal_font_size = s.terminal_font_size.round();
+            s.editor = s.editor.trim().to_string();
+            s.logs_dir = s.logs_dir.trim().to_string();
+            r = DialogResult::SavePreferences(Box::new(s));
+        }
+        if ui.button("Annuler").clicked() {
+            r = DialogResult::Close;
+        }
+    });
+    r
 }
 
 pub enum Dialog {
@@ -503,7 +611,7 @@ pub enum DialogResult {
     Close,
     SaveSnippets(Vec<Snippet>),
     SaveServer { profile: ServerProfile, connect: bool },
-    SavePreferences { editor: String, timeout: u64, check_updates: bool, font_size: f32, theme: TermTheme, restore_tabs: bool, lanes: usize },
+    SavePreferences(Box<Settings>),
     DeleteServer(u64),
     Mkdir { tab: u64, side: Side, path: PathBuf },
     Rename { tab: u64, side: Side, from: PathBuf, to: PathBuf },
@@ -653,81 +761,7 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 });
                 r
             }
-            Dialog::Preferences(form) => {
-                ui.heading("Préférences");
-                ui.add_space(6.0);
-                egui::Grid::new("prefs").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                    ui.label("Éditeur de texte");
-                    ui.add(
-                        TextEdit::singleline(&mut form.editor)
-                            .hint_text(format!("vide = application par défaut ({})", crate::sys::OPENER))
-                            .desired_width(300.0),
-                    );
-                    ui.end_row();
-                    ui.label("");
-                    ui.label(
-                        RichText::new("Commande lancée avec le fichier en argument, par exemple : code -n, gedit, kate, gnome-text-editor, subl.")
-                            .small()
-                            .weak(),
-                    );
-                    ui.end_row();
-                    ui.label("Délai de connexion (s)");
-                    ui.add(TextEdit::singleline(&mut form.timeout).desired_width(60.0));
-                    ui.end_row();
-                    ui.label("Transferts simultanés");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut form.lanes).range(1..=crate::transfer::MAX_LANES).suffix(" fichier(s)"));
-                        ui.weak("à la fois (une connexion chacun ; 1 : un par un)");
-                    });
-                    ui.end_row();
-                    ui.label("Terminal : couleurs");
-                    egui::ComboBox::from_id_salt("prefs-theme").selected_text(form.theme.label()).show_ui(ui, |ui| {
-                        for t in TermTheme::ALL {
-                            ui.selectable_value(&mut form.theme, t, t.label());
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Terminal : police");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut form.font_size).range(TERMINAL_FONT_RANGE).speed(0.2).suffix(" pt"));
-                        ui.weak("(aussi Cmd/Ctrl + / − / 0 dans un terminal)");
-                    });
-                    ui.end_row();
-                    ui.label("Au lancement");
-                    ui.checkbox(&mut form.restore_tabs, "Rouvrir les onglets ouverts à la fermeture");
-                    ui.end_row();
-                    ui.label("Mises à jour");
-                    ui.checkbox(&mut form.check_updates, "Rechercher une nouvelle version au lancement (sur GitHub)");
-                    ui.end_row();
-                });
-                if let Some(err) = &form.error {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                }
-                ui.add_space(8.0);
-                let mut r = DialogResult::Keep;
-                ui.horizontal(|ui| {
-                    if ui.button("Enregistrer").clicked() {
-                        match form.timeout.trim().parse::<u64>() {
-                            Ok(t) if (1..=600).contains(&t) => {
-                                r = DialogResult::SavePreferences {
-                                    editor: form.editor.trim().to_string(),
-                                    timeout: t,
-                                    check_updates: form.check_updates,
-                                    font_size: form.font_size.round(),
-                                    theme: form.theme,
-                                    restore_tabs: form.restore_tabs,
-                                    lanes: form.lanes,
-                                };
-                            }
-                            _ => form.error = Some("Délai : nombre de secondes entre 1 et 600.".into()),
-                        }
-                    }
-                    if ui.button("Annuler").clicked() {
-                        r = DialogResult::Close;
-                    }
-                });
-                r
-            }
+            Dialog::Preferences(form) => prefs_form(ui, form),
             Dialog::Tunnel(form) => tunnel_form(ui, form),
             Dialog::Serial(form) => serial_form(ui, form),
             Dialog::DeleteSerial { id, name } => {
@@ -909,6 +943,23 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
             })
             .response
             .on_hover_text("Serveur enregistré par lequel passer pour joindre celui-ci (bastion).");
+        ui.end_row();
+
+        ui.label("Explorateur de fichiers");
+        egui::ComboBox::from_id_salt("server-files")
+            .selected_text(p.files.label())
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                for f in FileProtocol::ALL {
+                    ui.selectable_value(&mut p.files, f, f.label());
+                }
+            })
+            .response
+            .on_hover_text(
+                "SFTP fait tout et convient presque toujours. SCP sert aux serveurs sans SFTP (routeurs, OpenWrt \
+                 avec dropbear, systèmes embarqués) : fichiers par scp, le reste par des commandes du shell ; \
+                 pas de reprise des téléchargements. « Aucun » : double-clic ouvre le terminal.",
+            );
         ui.end_row();
 
         ui.label("Agent SSH");

@@ -172,6 +172,7 @@ impl TermGroup {
             cd_dir: None,
             position: TermPosition::Right,
             split: Some(self.terms.len() < MAX_TERMS),
+            handle: None,
         };
         let o = self.terms[i].show(ui, Some(opts));
         if o.split {
