@@ -206,6 +206,14 @@ impl OxyApp {
                             ui.close();
                         }
                         if ui
+                            .button("🔑 Installer une clé SSH…")
+                            .on_hover_text("Crée (ou choisit) une clé et l'installe sur ce serveur : plus de mot de passe à taper")
+                            .clicked()
+                        {
+                            *action = Some(ServerAction::InstallKey(s.id));
+                            ui.close();
+                        }
+                        if ui
                             .button("🔑 Oublier le mot de passe mémorisé")
                             .on_hover_text("Retire du trousseau du système le mot de passe de ce serveur et la phrase de passe de sa clé")
                             .clicked()

@@ -48,6 +48,11 @@ pub struct SerialTab {
     hex_input: String,
     /// Appareil débranché : dernière recherche de son retour.
     reconnect_wait: Option<std::time::Instant>,
+    /// Courbes des nombres reçus.
+    plot: super::plot::Plotter,
+    /// Traceur affiché sous le terminal ; part de la hauteur laissée au terminal.
+    plot_visible: bool,
+    plot_split: f32,
 }
 
 /// Ce que l'application doit faire après l'affichage de l'onglet.
@@ -121,6 +126,9 @@ impl SerialTab {
             hex_line: Vec::new(),
             hex_input: String::new(),
             reconnect_wait: None,
+            plot: super::plot::Plotter::default(),
+            plot_visible: false,
+            plot_split: 0.55,
         }
     }
 
@@ -235,6 +243,7 @@ impl SerialTab {
                 SerialEvent::Data(d) => {
                     self.rx += d.len() as u64;
                     self.show_received(&d);
+                    self.plot.feed(&d);
                     replies.extend(self.term.take_replies());
                     if let Some((path, w)) = &mut self.log
                         && let Err(e) = w.write_all(&d)
@@ -432,6 +441,8 @@ impl SerialTab {
             }
             ui.checkbox(&mut self.settings.reconnect, "Reconnexion")
                 .on_hover_text("Appareil débranché : le port est rouvert automatiquement à son retour");
+            ui.checkbox(&mut self.plot_visible, "📈 Traceur")
+                .on_hover_text("Courbes des nombres reçus (une ligne par mesure : « 21.5 40 », « temp:21.5,hum:40 »…)");
             ui.separator();
             let log_label = if self.log.is_some() { "⏹ Arrêter le journal" } else { "⏺ Journal" };
             let tip = match &self.log {
@@ -502,7 +513,18 @@ impl SerialTab {
         }
         ui.add_space(2.0);
 
-        let mut typed = self.term.show(ui, KeyOpts { enter: self.settings.enter.bytes(), ctrl_v_pastes: true });
+        let keys = KeyOpts { enter: self.settings.enter.bytes(), ctrl_v_pastes: true };
+        let mut typed = if self.plot_visible {
+            let id = ui.id().with(("serial-plot", self.id));
+            let [mut top, mut bottom] = super::split::split(ui, id, super::split::Axis::Vertical, &mut self.plot_split, [80.0, 120.0]);
+            let typed = self.term.show(&mut top, keys);
+            if let Some(f) = self.plot.show(&mut bottom) {
+                out.flash = Some(f);
+            }
+            typed
+        } else {
+            self.term.show(ui, keys)
+        };
         typed.extend(snippet.unwrap_or_default());
         if !typed.is_empty() {
             if self.settings.local_echo && open {

@@ -62,7 +62,7 @@ impl AuthCache {
     fn passphrase(&self) -> Option<String> {
         self.lock().passphrase.clone()
     }
-    fn set_passphrase(&self, p: Option<String>) {
+    pub(crate) fn set_passphrase(&self, p: Option<String>) {
         if p.is_some() {
             self.lock().passphrase = p;
         }

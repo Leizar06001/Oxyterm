@@ -161,6 +161,8 @@ pub struct SessionTab {
     /// Ouvrir le terminal dès qu'un volet distant est connecté (il profite
     /// alors du mot de passe déjà saisi).
     pub term_on_connect: bool,
+    /// Fenêtre « Comparer les dossiers » ouverte.
+    pub compare: Option<super::compare::CompareView>,
 }
 
 impl SessionTab {
@@ -186,7 +188,11 @@ impl SessionTab {
                 PaneSlot::new(Side::Left, left, &known_hosts, timeout),
                 PaneSlot::new(Side::Right, right, &known_hosts, timeout),
             ],
-            transfers: TransferManager::new(notify.clone(), settings.conflict_policy),
+            transfers: {
+                let t = TransferManager::new(notify.clone(), settings.conflict_policy);
+                t.set_lanes(settings.parallel_transfers);
+                t
+            },
             prompts: VecDeque::new(),
             prompt_inputs: Vec::new(),
             prompt_fresh: true,
@@ -204,6 +210,7 @@ impl SessionTab {
             term_split: 0.55,
             hide_local: false,
             term_on_connect: false,
+            compare: None,
         };
         tab.update_live();
         for side in Side::BOTH {
@@ -446,6 +453,7 @@ impl SessionTab {
 
     /// Change ce qu'affiche un volet : cet ordinateur (`None`) ou un serveur.
     pub fn set_location(&mut self, side: Side, profile: Option<ServerProfile>) {
+        self.compare = None;
         let old = self.pane(side).end.id;
         self.drop_prompts(PromptOrigin::Pane(old));
         let what = profile.as_ref().map(|p| p.display_name()).unwrap_or_else(|| "cet ordinateur".into());
@@ -466,6 +474,8 @@ impl SessionTab {
     /// Échange les deux volets : chacun garde sa connexion, son dossier et
     /// sa sélection.
     pub fn swap_panes(&mut self) {
+        // La comparaison ouverte ne correspond plus aux côtés.
+        self.compare = None;
         self.panes.swap(0, 1);
         for side in Side::BOTH {
             self.panes[side.idx()].view.side = side;
@@ -1062,6 +1072,33 @@ mod tests {
         assert_eq!(tab.terminal_targets().iter().map(|t| t.0).collect::<Vec<_>>(), [None][..usize::from(crate::shell::LOCAL_AVAILABLE)]);
         tab.active_side = Side::Right;
         assert_eq!(tab.terminal_dir().as_deref(), b.to_str());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Une comparaison ouverte n'est plus valable après une inversion des
+    /// volets ou un changement de machine (sinon une copie partirait dans
+    /// le mauvais sens).
+    #[test]
+    fn panes_change_invalidates_comparison() {
+        let base = std::env::temp_dir().join(format!("oxyterm-cmpinv-{}", std::process::id()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut tab = SessionTab::new(1, None, None, &Settings::default(), Arc::new(|| {}));
+        tab.navigate_local(Side::Left, a.clone());
+        tab.navigate_local(Side::Right, b.clone());
+        let view = super::super::compare::CompareView::start(&tab, Arc::new(|| {})).unwrap();
+        assert!(view.still_matches(&tab));
+        tab.compare = Some(view);
+        tab.swap_panes();
+        assert!(tab.compare.is_none(), "inversion : fenêtre fermée");
+        let view = super::super::compare::CompareView::start(&tab, Arc::new(|| {})).unwrap();
+        // Même si la fenêtre était restée ouverte, la copie serait refusée.
+        tab.swap_panes();
+        assert!(!view.still_matches(&tab));
+        tab.compare = Some(view);
+        tab.set_location(Side::Left, None);
+        assert!(tab.compare.is_none(), "changement de machine : fenêtre fermée");
         let _ = std::fs::remove_dir_all(&base);
     }
 

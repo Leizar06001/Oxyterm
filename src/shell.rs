@@ -248,6 +248,8 @@ fn run_ssh(params: &ConnectParams, auth: &AuthCache, cols: u16, rows: u16, ctx: 
     sess.set_blocking(false);
 
     let result = ssh_loop(&sess, &mut ch, (cols, rows), ctx, &mut agent);
+    // Arrête le transfert d'agent avant de fermer le canal (Unix).
+    #[cfg(unix)]
     drop(agent);
 
     sess.set_blocking(true);

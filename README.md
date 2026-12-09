@@ -25,6 +25,21 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   terminal, `git`, `ssh`… utilisent les clés de l'agent de cet ordinateur sans qu'elles le
   quittent. À réserver aux serveurs de confiance.
 - **Connexion rapide** : `utilisateur@hôte:port` dans la barre du haut ou sur l'accueil.
+- **Palette de commandes** (Cmd/Ctrl+Maj+P, ou Outils) : taper quelques lettres ouvre un serveur
+  (fichiers, terminal, fichiers + terminal), une configuration série, un port détecté, un onglet
+  ouvert, démarre ou arrête un tunnel, ou lance une action (préférences, nouvelle clé…). Les
+  accents et l'ordre des mots ne comptent pas.
+- **Clés SSH** : clic droit sur un serveur → « Installer une clé SSH… » crée une clé Ed25519 (ou en
+  choisit une de `~/.ssh`), l'ajoute à `~/.ssh/authorized_keys` du serveur (comme `ssh-copy-id`,
+  le mot de passe est demandé une dernière fois), vérifie qu'une connexion par la seule clé
+  fonctionne, puis règle le serveur pour l'utiliser. Une clé existante n'est jamais écrasée ;
+  avec une phrase de passe, elle est chiffrée (format OpenSSH). Fichier → « Créer une clé SSH… »
+  pour la créer seulement.
+- **Export / import de la configuration** (menu Fichier) : serveurs avec leurs rebonds et
+  tunnels, configurations série, commandes enregistrées, dans un fichier à reprendre sur un autre
+  ordinateur (jamais de mot de passe). L'import ajoute ce qui manque sans rien modifier
+  (identifiants renumérotés, doublons ignorés) et accepte aussi le `config.toml` d'un autre
+  ordinateur ; les clés privées absentes de cet ordinateur sont signalées.
 - **Onglets** : clic du milieu pour fermer, clic droit pour reconnecter, dupliquer ou fermer les
   autres ; Ctrl+Tab et Ctrl+Maj+Tab pour passer de l'un à l'autre. Les onglets ouverts à la
   fermeture (fichiers avec leurs dossiers, terminaux, ports série) sont rouverts au lancement
@@ -65,14 +80,25 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
     fichier temporaire local et sans que les serveurs aient besoin de se joindre ;
   - glisser-déposer entre les volets, y compris sur un sous-dossier ;
   - double-clic sur un fichier, boutons Envoyer / Télécharger / Copier ;
+  - **plusieurs fichiers à la fois** (4 par défaut, réglable de 1 à 8 dans Fichier → Préférences) :
+    chacun sur sa propre connexion, ouverte avec les identifiants déjà donnés (jamais de nouvelle
+    question : sinon, un fichier à la fois). Beaucoup plus rapide pour de nombreux petits fichiers
+    ou sur une liaison lointaine. Une seule question de conflit à la fois ; « pour tous » vaut pour
+    toutes les connexions ;
   - file d'attente avec progression, débit, temps restant, annulation et relance ;
   - conservation des dates de modification et des droits ;
   - téléchargement dans un fichier `.part` renommé à la fin ; si la connexion est perdue, ce
     début est gardé et « Relancer » reprend le téléchargement à sa suite (si le fichier distant
     n'a pas changé entre-temps) ;
   - si le fichier existe : demander, écraser, ignorer, ou écraser s'il est différent.
-- Les transferts passent par **une connexion SSH dédiée** : la navigation reste fluide pendant
+- Les transferts passent par **des connexions SSH dédiées** : la navigation reste fluide pendant
   un gros transfert.
+- **Comparer les dossiers** (bouton « ⚖ Comparer » au-dessus des volets) : les dossiers des deux
+  volets (cet ordinateur ou des serveurs) sont comparés, sous-dossiers compris (taille, date à la
+  seconde près ; liens symboliques non suivis). La liste montre ce qui n'existe que d'un côté, ce
+  qui est plus récent d'un côté, ce qui diffère par la taille. Chaque ligne a son sens de copie
+  (➡, ⬅ ou rien), proposé d'office ; « Synchroniser » met les copies dans la file de transferts
+  habituelle (la règle « si le fichier existe » s'applique). Rien n'est jamais supprimé.
 - **Mots de passe mémorisés** : la case « Mémoriser dans le trousseau du système » de la fenêtre
   de mot de passe (ou de phrase de passe d'une clé) l'enregistre dans le trousseau du système :
   GNOME Keyring ou KWallet (Secret Service) sous Linux, Trousseau sous macOS, Gestionnaire
@@ -94,6 +120,18 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
     alternatif (`vim`, `htop`, `less`), collage encadré, titre de fenêtre, historique de 10 000
     lignes, molette transmise aux programmes plein écran ;
   - la taille du terminal suit celle de la fenêtre ;
+  - **souris** pour les programmes qui la demandent (`htop`, `mc`, `vim` avec `mouse=a`, `tmux`) :
+    clics, glisser, molette, aux formats SGR, UTF-8 ou historique ; Maj+clic garde la sélection et
+    le menu du terminal ;
+  - **⊞ Scinder** : jusqu'à quatre terminaux dans un même onglet (côte à côte, puis en grille), sur
+    la même machine et sans redemander le mot de passe ; le terminal actif est encadré, « 🗙 » en
+    ferme un ; utile avec 📡 l'envoi simultané ;
+  - **📊 surveillance** du serveur sous un terminal SSH : processeur, mémoire, disque `/`, charge
+    et durée de fonctionnement, relevés toutes les 3 s dans `/proc` (serveurs Linux) par une
+    connexion à part qui réutilise les identifiants du terminal et ne pose jamais de question
+    (sinon la barre ne s'affiche pas) ; 📊 l'active ou la désactive pour tous les terminaux ;
+  - **⏺ Journal** : la session (texte affiché, sans couleurs ni séquences d'échappement) est
+    écrite dans `~/oxyterm-logs/ssh-<serveur>-<date>.log` ;
   - police : Cmd/Ctrl + `+` / `−` / `0` (commune à tous les terminaux et enregistrée) ; couleurs :
     Sombre, Clair, Solarized ou Gruvbox (Fichier → Préférences) ;
   - recherche dans l'historique : Cmd+F sous macOS, Ctrl+Maj+F ailleurs (Ctrl+F reste au shell),
@@ -126,6 +164,10 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   - vitesse et format (bits, parité, stop, contrôle de flux), modifiables port ouvert ;
   - lignes DTR et RTS, break, fin de ligne envoyée par Entrée (CR, LF, CR+LF), écho local ;
   - horodatage : l'heure de réception (à la milliseconde) au début de chaque ligne ;
+  - **📈 Traceur** : les nombres de chaque ligne reçue deviennent des courbes sous le terminal,
+    comme le traceur de l'IDE Arduino (`21.5 40`, `temp:21.5,hum:40`, `temp=21.5`,
+    `Température : 21.5 °C`) ; durée affichée, figer, masquer une courbe, copier les mesures en
+    CSV ;
   - « Hex » : données reçues en hexadécimal, 16 octets par ligne suivis de leur texte, et champ
     d'envoi d'octets (`01 A2 FF`, `0x0D,0x0A`…) ;
   - « Reconnexion » (activée par défaut) : appareil débranché, l'onglet guette son retour et
@@ -249,6 +291,12 @@ noms de fichiers (`src/update.rs`) : les changer des deux côtés à la fois.
 | Masquer le volet local | bouton « 💻 Volet local » (terminal affiché, un volet local et un serveur) |
 | Largeur des volets | glisser la poignée ; double-clic : parts égales |
 | Changer d'onglet | Ctrl+Tab, Ctrl+Maj+Tab ; clic du milieu ferme un onglet |
+| Palette de commandes | Cmd/Ctrl+Maj+P, puis quelques lettres et Entrée |
+| Plus de mot de passe | clic droit sur un serveur → « Installer une clé SSH… » |
+| Comparer deux dossiers | bouton « ⚖ Comparer » au-dessus des volets |
+| Plusieurs terminaux dans un onglet | bouton « ⊞ » de la barre du terminal (4 au plus) |
+| Courbes d'un port série | case « 📈 Traceur » de l'onglet série |
+| Changer d'ordinateur | Fichier → Exporter la configuration…, puis Importer sur l'autre |
 | Liste de gauche | « « » la replie, « » » ou une icône du bandeau la rouvre, « 📌 » la fixe ; aussi dans le menu Affichage |
 | Ne plus taper le mot de passe | cocher « Mémoriser dans le trousseau du système » à la prochaine connexion |
 | Créer un tunnel | onglet « Tunnels » à gauche → ➕, ou clic droit sur un serveur |
@@ -288,6 +336,8 @@ restore_tabs = true            # rouvrir au lancement les onglets ouverts à la 
 terminal_font_size = 13.0
 terminal_theme = "dark"        # dark | light | solarized | gruvbox
 sidebar_pinned = false         # true : la liste de gauche ne se replie pas à l'ouverture d'un onglet
+remote_monitor = true          # barre de surveillance sous les terminaux SSH
+parallel_transfers = 4         # fichiers transférés en même temps (1 à 8)
 # known_hosts = "/chemin/vers/known_hosts"   # défaut : ~/.ssh/known_hosts
 
 [[server]]
@@ -380,7 +430,22 @@ utilisent un trousseau en mémoire : celui du système n'est jamais touché.
 d'octets bruts, changement de vitesse port ouvert, débranchement. Un test de l'interface vérifie
 que la saisie dans le terminal (texte, Entrée, flèches, Ctrl+C, collage) arrive à l'appareil.
 
-Les tests unitaires de l'interface vérifient aussi le partage des zones (glisser la poignée,
+`tests/parallel_integration.rs` envoie et télécharge 61 fichiers (dont un de 8 Mo) sur quatre
+connexions : contenu identique octet par octet, progression exacte, une seule question pour
+« écraser tout », et une annulation qui ne laisse aucun fichier incomplet.
+
+`tests/keys_integration.rs` crée une clé chiffrée (lue par `ssh-keygen`), l'installe sur un `sshd`
+jetable puis s'y connecte avec elle seule ; une deuxième installation n'ajoute rien. Le fichier
+`authorized_keys` visé est celui du dossier du test, jamais `~/.ssh`.
+
+`tests/monitor_integration.rs` lit les relevés d'un `sshd` jetable et vérifie qu'aucune question
+n'est posée quand une phrase de passe manque (la surveillance est alors indisponible).
+
+Les tests unitaires couvrent aussi l'export / import (renumérotation, rebonds, tunnels, doublons),
+la souris du terminal (encodages, molette, glisser, Maj), le journal de session (séquences
+retirées, barres de progression), le traceur série (formats de lignes, mémoire bornée), la
+comparaison de dossiers, la palette (accents, ordre) et la grille de terminaux. Ceux de
+l'interface vérifient aussi le partage des zones (glisser la poignée,
 double-clic, un contenu trop large n'agrandit pas un volet), le masquage du volet local, les
 configurations série (une configuration dont l'appareil est absent n'ouvre rien d'autre),
 l'horodatage, et que chaque symbole affiché existe dans les polices d'egui.
@@ -404,6 +469,11 @@ src/
 ├── serial.rs      ports série : détection, réglages, thread de lecture et d'écriture
 ├── prompt.rs      questions des threads réseau vers l'interface
 ├── secrets.rs     mots de passe mémorisés dans le trousseau du système
+├── keys.rs        clés SSH : création Ed25519, installation (authorized_keys), vérification
+├── portable.rs    export / import de la configuration entre ordinateurs
+├── compare.rs     comparaison de deux arborescences (locales ou distantes)
+├── monitor.rs     surveillance d'un serveur Linux (/proc) par une connexion à part
+├── textlog.rs     journal de session en texte brut (séquences d'échappement retirées)
 ├── sys.rs         ce qui dépend du système : poll / WSAPoll, réveil des threads, droits
 ├── fsentry.rs     entrées de fichiers, tri, formatage
 ├── update.rs      mises à jour : dernière version sur GitHub, téléchargement, remplacement
@@ -420,9 +490,8 @@ d'hôte ou un conflit.
 
 ## Pistes pour la suite
 
-- Terminal : souris pour les programmes qui la demandent (`htop`, `mc`) ; transfert de l'agent
-  SSH sous Windows
-- Transferts parallèles
+- Terminal : transfert de l'agent SSH sous Windows
+- Telnet et TCP brut ; import des sessions MobaXterm et PuTTY
 - Port série : envoi de fichiers (XMODEM / YMODEM)
 - Copie serveur → serveur « en direct » (scp lancé sur le serveur source, avec transfert d'agent),
   quand les deux serveurs peuvent se joindre

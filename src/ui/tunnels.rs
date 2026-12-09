@@ -23,6 +23,7 @@ pub struct TunnelPrompt {
     pub req: PromptRequest,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum TunnelAction {
     New,
     Edit(u64),

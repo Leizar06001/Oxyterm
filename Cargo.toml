@@ -38,6 +38,7 @@ serde_json = "1"
 sha2 = "0.10"
 # Signature des versions publiées (clé publique : .github/minisign.pub).
 minisign-verify = "0.2"
+ssh-key = { version = "0.6", features = ["ed25519", "encryption", "getrandom", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

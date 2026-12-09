@@ -100,11 +100,13 @@ fn palette(theme: TermTheme) -> &'static Palette {
 pub struct TermPrefs {
     pub font_size: f32,
     pub theme: TermTheme,
+    /// Barre de surveillance sous les terminaux SSH.
+    pub monitor: bool,
 }
 
 impl Default for TermPrefs {
     fn default() -> Self {
-        Self { font_size: TERMINAL_FONT_SIZE, theme: TermTheme::default() }
+        Self { font_size: TERMINAL_FONT_SIZE, theme: TermTheme::default(), monitor: true }
     }
 }
 
@@ -188,6 +190,9 @@ pub struct Terminal {
     search: Option<Search>,
     /// Lien sous la souris (Cmd/Ctrl enfoncé) : souligné.
     hover_link: Option<Match>,
+    /// Souris transmise au programme : bouton enfoncé (code), dernière case.
+    mouse_down: Option<u8>,
+    mouse_cell: Option<(usize, usize)>,
 }
 
 impl Terminal {
@@ -206,6 +211,8 @@ impl Terminal {
             paste_requested: false,
             search: None,
             hover_link: None,
+            mouse_down: None,
+            mouse_cell: None,
         }
     }
 
@@ -324,11 +331,16 @@ impl Terminal {
         }
         let origin = rect.min + Vec2::splat(PAD);
 
-        let mut out = self.mouse(ui, &resp, origin, cw, rh);
+        let reporting = self.mouse_reporting(ui);
+        let mut out = self.mouse(ui, &resp, rect, origin, cw, rh, reporting);
         if focused || self.paste_requested {
             out.extend(self.keyboard(ui, keys, focused));
         }
-        self.context_menu(&resp);
+        // Programme qui suit la souris : le clic droit lui revient (Maj+clic
+        // droit : menu).
+        if !reporting {
+            self.context_menu(&resp);
+        }
         if !out.is_empty() {
             self.term.selection = None;
             self.term.scroll_display(Scroll::Bottom);
@@ -463,9 +475,91 @@ impl Terminal {
         (alacritty_terminal::term::viewport_to_point(offset, Point::new(line, Column(col))), side)
     }
 
-    /// Souris : molette et sélection. Renvoie les octets à envoyer (molette
-    /// dans un programme plein écran comme `less` : flèches).
-    fn mouse(&mut self, ui: &Ui, resp: &egui::Response, origin: Pos2, cw: f32, rh: f32) -> Vec<u8> {
+    /// Le programme suit-il la souris (`htop`, `mc`, `vim` avec `mouse=a`) ?
+    /// Maj enfoncée : la souris reste au terminal (sélection, menu).
+    fn mouse_reporting(&mut self, ui: &Ui) -> bool {
+        let on = self.term.mode().intersects(TermMode::MOUSE_MODE) && !ui.input(|i| i.modifiers.shift);
+        if !on {
+            self.mouse_down = None;
+            self.mouse_cell = None;
+        }
+        on
+    }
+
+    /// Case sous le pointeur, comptée à partir de 1 (comme le veulent les programmes).
+    fn report_cell(&self, pos: Pos2, origin: Pos2, cw: f32, rh: f32) -> (usize, usize) {
+        let col = (((pos.x - origin.x) / cw).max(0.0) as usize).min(self.cols - 1);
+        let line = (((pos.y - origin.y) / rh).max(0.0) as usize).min(self.rows - 1);
+        (col + 1, line + 1)
+    }
+
+    /// Clics, relâchements et déplacements transmis au programme.
+    /// `over` : le pointeur est sur le terminal (et non sur une fenêtre
+    /// affichée par-dessus, comme la palette ou un dialogue).
+    #[allow(clippy::too_many_arguments)]
+    fn report_mouse(&mut self, ui: &Ui, rect: Rect, over: bool, origin: Pos2, cw: f32, rh: f32) -> Vec<u8> {
+        let mode = *self.term.mode();
+        let mut out = Vec::new();
+        let events = ui.input(|i| i.events.clone());
+        for ev in events {
+            match ev {
+                // Maj+clic : sélection ou menu du terminal, pas pour le programme.
+                egui::Event::PointerButton { modifiers, pressed: true, .. } if modifiers.shift => {}
+                egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                    let code = match button {
+                        egui::PointerButton::Primary => 0,
+                        egui::PointerButton::Middle => 1,
+                        egui::PointerButton::Secondary => 2,
+                        _ => continue,
+                    } | mouse_mods(modifiers);
+                    let cell = self.report_cell(pos, origin, cw, rh);
+                    if pressed {
+                        if !rect.contains(pos) || !over {
+                            continue;
+                        }
+                        self.mouse_down = Some(code);
+                        out.extend(mouse_report(mode, code, cell, true));
+                    } else if let Some(down) = self.mouse_down.take() {
+                        out.extend(mouse_report(mode, down, cell, false));
+                    }
+                    self.mouse_cell = Some(cell);
+                }
+                egui::Event::PointerMoved(pos) => {
+                    let cell = self.report_cell(pos, origin, cw, rh);
+                    if self.mouse_cell == Some(cell) {
+                        continue;
+                    }
+                    match self.mouse_down {
+                        Some(b) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
+                            out.extend(mouse_report(mode, b + 32, cell, true));
+                        }
+                        None if mode.contains(TermMode::MOUSE_MOTION) && rect.contains(pos) && over => {
+                            out.extend(mouse_report(mode, 3 + 32, cell, true));
+                        }
+                        _ => {}
+                    }
+                    self.mouse_cell = Some(cell);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Souris : molette et sélection, ou transmise au programme qui la suit.
+    /// Renvoie les octets à envoyer (molette dans un programme plein écran
+    /// comme `less` : flèches).
+    #[allow(clippy::too_many_arguments)]
+    fn mouse(
+        &mut self,
+        ui: &Ui,
+        resp: &egui::Response,
+        rect: Rect,
+        origin: Pos2,
+        cw: f32,
+        rh: f32,
+        reporting: bool,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         if resp.hovered() {
             let (dy, mods) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers));
@@ -475,7 +569,15 @@ impl Terminal {
                 if lines != 0 {
                     self.scroll_acc -= lines as f32;
                     let mode = *self.term.mode();
-                    if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !mods.shift {
+                    if reporting {
+                        // Molette : boutons 64 (haut) et 65 (bas).
+                        let pos = ui.input(|i| i.pointer.hover_pos()).unwrap_or(origin);
+                        let cell = self.report_cell(pos, origin, cw, rh);
+                        let code = if lines > 0 { 64 } else { 65 } | mouse_mods(mods);
+                        for _ in 0..lines.unsigned_abs().min(10) {
+                            out.extend(mouse_report(mode, code, cell, true));
+                        }
+                    } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !mods.shift {
                         let app = mode.contains(TermMode::APP_CURSOR);
                         let key = if lines > 0 { Key::ArrowUp } else { Key::ArrowDown };
                         let seq = key_bytes(key, Modifiers::NONE, app, b"\r").unwrap_or_default();
@@ -487,6 +589,10 @@ impl Terminal {
                     }
                 }
             }
+        }
+        if reporting {
+            out.extend(self.report_mouse(ui, rect, resp.contains_pointer(), origin, cw, rh));
+            return out;
         }
         let Some(pos) = resp.interact_pointer_pos() else { return out };
         let (point, side) = self.cell_at(pos, origin, cw, rh);
@@ -962,6 +1068,36 @@ fn key_bytes(key: Key, m: Modifiers, app_cursor: bool, enter: &[u8]) -> Option<V
     Some(b)
 }
 
+/// Bits des touches de modification dans un code de souris (Alt : 8, Ctrl : 16).
+fn mouse_mods(m: Modifiers) -> u8 {
+    (if m.alt { 8 } else { 0 }) | (if m.ctrl { 16 } else { 0 })
+}
+
+/// Séquence envoyée au programme pour un événement de souris : format SGR
+/// (`ESC [ < b ; x ; y M/m`) s'il l'a demandé, sinon le format historique
+/// (`ESC [ M` puis trois octets, coordonnées limitées à 223 ; en UTF-8 si
+/// demandé). `cell` : colonne et ligne, à partir de 1.
+fn mouse_report(mode: TermMode, code: u8, cell: (usize, usize), pressed: bool) -> Vec<u8> {
+    let (x, y) = cell;
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return format!("\x1b[<{code};{x};{y}{}", if pressed { 'M' } else { 'm' }).into_bytes();
+    }
+    // Relâchement : bouton 3, modificateurs gardés.
+    let b = if pressed { code } else { (code & !0b11) | 3 };
+    let mut out = b"\x1b[M".to_vec();
+    out.push(32 + b);
+    for v in [x, y] {
+        if mode.contains(TermMode::UTF8_MOUSE) {
+            let c = char::from_u32((32 + v.min(2015)) as u32).unwrap_or(' ');
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        } else {
+            out.push(32 + v.min(223) as u8);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,6 +1299,74 @@ mod tests {
         run(&mut t, vec![click(false)]);
         assert!(run(&mut t, vec![Event::Text("b".into())]).is_empty(), "clavier rendu après un clic ailleurs");
         assert!(!ctx.egui_wants_keyboard_input());
+    }
+
+    #[test]
+    fn mouse_report_encodings() {
+        let click = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(mouse_report(click, 0, (1, 1), true), b"\x1b[M !!");
+        assert_eq!(mouse_report(click, 0, (1, 1), false), b"\x1b[M#!!", "relâchement : bouton 3");
+        assert_eq!(mouse_report(click, 16, (300, 2), true), b"\x1b[M0\xff\"", "Ctrl, colonne limitée à 223");
+        let sgr = click | TermMode::SGR_MOUSE;
+        assert_eq!(mouse_report(sgr, 2, (120, 40), true), b"\x1b[<2;120;40M");
+        assert_eq!(mouse_report(sgr, 2, (120, 40), false), b"\x1b[<2;120;40m");
+        let utf8 = click | TermMode::UTF8_MOUSE;
+        assert_eq!(mouse_report(utf8, 0, (300, 1), true), "\x1b[M \u{14c}!".as_bytes());
+    }
+
+    #[test]
+    fn mouse_goes_to_programs_that_ask() {
+        let ctx = egui::Context::default();
+        let mut t = Terminal::new();
+        let keys = KeyOpts { enter: b"\r", ctrl_v_pastes: false };
+        let run = |t: &mut Terminal, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let _ = ctx.run_ui(input, |ui| out = t.show(ui, keys));
+            out
+        };
+        let at = Pos2::new(PAD + 1.0, PAD + 1.0);
+        let button = |pressed, modifiers| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers };
+        run(&mut t, vec![]);
+        // Sans demande du programme : rien n'est envoyé (sélection).
+        assert!(run(&mut t, vec![Event::PointerMoved(at), button(true, Modifiers::NONE)]).is_empty());
+        assert!(run(&mut t, vec![button(false, Modifiers::NONE)]).is_empty());
+
+        // `htop` : clics (1000) au format SGR (1006).
+        t.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(run(&mut t, vec![button(true, Modifiers::NONE)]), b"\x1b[<0;1;1M");
+        assert_eq!(run(&mut t, vec![button(false, Modifiers::NONE)]), b"\x1b[<0;1;1m");
+        // Déplacement sans suivi des mouvements : rien.
+        assert!(run(&mut t, vec![Event::PointerMoved(Pos2::new(300.0, 200.0))]).is_empty());
+        // Molette : bouton 64 (vers le haut).
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        let mut got = Vec::new();
+        for i in 0..20 {
+            got.extend(run(&mut t, if i == 0 { vec![wheel.clone()] } else { vec![] }));
+        }
+        let text = String::from_utf8(got).unwrap();
+        assert!(text.starts_with("\x1b[<64;") && text.ends_with('M'), "{text:?}");
+        // Glisser (1002) : mouvements avec le bouton enfoncé (32 + 0).
+        t.feed(b"\x1b[?1002h");
+        run(&mut t, vec![Event::PointerMoved(at), button(true, Modifiers::NONE)]);
+        let moved = run(&mut t, vec![Event::PointerMoved(Pos2::new(at.x + 60.0, at.y))]);
+        assert!(String::from_utf8(moved).unwrap().starts_with("\x1b[<32;"));
+        run(&mut t, vec![button(false, Modifiers::NONE)]);
+        // Maj : la souris reste au terminal.
+        assert!(run(&mut t, vec![button(true, Modifiers::SHIFT)]).is_empty());
+        run(&mut t, vec![button(false, Modifiers::SHIFT)]);
+        // Le programme quitte (1000l) : plus rien n'est envoyé.
+        t.feed(b"\x1b[?1002l\x1b[?1000l");
+        assert!(run(&mut t, vec![button(true, Modifiers::NONE)]).is_empty());
     }
 
     #[test]

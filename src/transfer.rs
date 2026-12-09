@@ -5,11 +5,11 @@
 //! fichier temporaire local. Le thread ouvre ses propres connexions SSH, à la
 //! demande, avec les identifiants déjà validés par les volets.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,11 +18,16 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use ssh2::{FileStat, OpenFlags, OpenType, Sftp};
 
 use crate::config::ConflictPolicy;
-use crate::prompt::{ConflictChoice, ConflictInfo, PromptKind, PromptReply, Prompter};
+use crate::prompt::{ConflictChoice, ConflictInfo, NoPrompt, PromptKind, PromptReply, Prompter};
 use crate::session::{EventPrompter, Notify, SessionEvent};
 use crate::ssh::{self, AuthCache, ConnectParams, Connection};
 
 const CHUNK: usize = 256 * 1024;
+
+/// Fichiers transférés en même temps par défaut (connexions par serveur).
+pub const DEFAULT_LANES: usize = 4;
+/// Au plus.
+pub const MAX_LANES: usize = 8;
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
 const S_IFDIR: u32 = 0o040000;
@@ -162,6 +167,8 @@ pub struct JobProgress {
     /// Hors politique par défaut : état du fichier distant après le dernier
     /// fichier transféré (source d'un téléchargement, destination d'un envoi).
     pub remote_stamp: Option<RemoteStamp>,
+    /// Fichiers transférés en même temps (connexions utilisées).
+    pub lanes: usize,
 }
 
 impl Default for JobProgress {
@@ -179,6 +186,7 @@ impl Default for JobProgress {
             started: None,
             finished: None,
             remote_stamp: None,
+            lanes: 1,
         }
     }
 }
@@ -230,6 +238,8 @@ pub struct TransferManager {
     policy: Arc<Mutex<ConflictPolicy>>,
     /// Extrémités encore affichées : les connexions vers les autres sont fermées.
     live: Arc<Mutex<HashSet<u64>>>,
+    /// Fichiers transférés en même temps au sein d'un travail.
+    lanes: Arc<AtomicUsize>,
     next_id: u64,
 }
 
@@ -244,8 +254,14 @@ impl TransferManager {
             notify,
             policy: Arc::new(Mutex::new(policy)),
             live: Arc::new(Mutex::new(HashSet::new())),
+            lanes: Arc::new(AtomicUsize::new(DEFAULT_LANES)),
             next_id: 1,
         }
+    }
+
+    /// Nombre de fichiers transférés en même temps (1 : un par un).
+    pub fn set_lanes(&self, n: usize) {
+        self.lanes.store(n.clamp(1, MAX_LANES), Ordering::Relaxed);
     }
 
     pub fn set_policy(&self, policy: ConflictPolicy) {
@@ -328,6 +344,7 @@ impl TransferManager {
             notify: self.notify.clone(),
             policy: self.policy.clone(),
             live: self.live.clone(),
+            lanes: self.lanes.clone(),
         };
         thread::Builder::new()
             .name("transferts".into())
@@ -377,6 +394,7 @@ struct WorkerCtx {
     notify: Notify,
     policy: Arc<Mutex<ConflictPolicy>>,
     live: Arc<Mutex<HashSet<u64>>>,
+    lanes: Arc<AtomicUsize>,
 }
 
 type Pool = HashMap<u64, Connection>;
@@ -439,7 +457,7 @@ fn worker(rx: Receiver<Arc<TransferJob>>, ctx: WorkerCtx) {
         let final_state = match connect_ends(&job, &mut pool, &ctx) {
             Err(msg) => JobState::Failed(msg),
             Ok(()) => match (Fs::of(&job.src, &pool), Fs::of(&job.dst, &pool)) {
-                (Some(src), Some(dst)) => match JobRun::new(&job, src, dst, &ctx).run() {
+                (Some(src), Some(dst)) => match JobRun::new(&job, src, dst, &ctx, &Shared::default()).run() {
                     Ok(()) => JobState::Done,
                     Err(JobError::Cancelled) => JobState::Cancelled,
                     Err(JobError::Fatal(msg)) => JobState::Failed(msg),
@@ -515,6 +533,32 @@ enum Decision {
     Cancel,
 }
 
+/// État partagé par les voies (connexions) d'un même travail.
+#[derive(Default)]
+struct Shared {
+    /// Réponse « pour tous » à un conflit, valable pour toutes les voies.
+    sticky: Mutex<Option<ConflictPolicy>>,
+    /// Une seule question de conflit à la fois.
+    asking: Mutex<()>,
+    /// Une voie a rencontré une erreur fatale : les autres s'arrêtent.
+    stop: AtomicBool,
+}
+
+/// Connexions supplémentaires d'une voie (absentes pour cet ordinateur).
+struct Lane {
+    src: Option<Connection>,
+    dst: Option<Connection>,
+}
+
+impl Lane {
+    fn fs(c: &Option<Connection>) -> Fs<'_> {
+        match c {
+            Some(c) => Fs::Remote(&c.sftp),
+            None => Fs::Local,
+        }
+    }
+}
+
 struct JobRun<'a> {
     job: &'a TransferJob,
     src: Fs<'a>,
@@ -522,17 +566,19 @@ struct JobRun<'a> {
     /// Source et destination sur la même machine (même serveur des deux côtés).
     same_place: bool,
     ctx: &'a WorkerCtx,
-    sticky: Option<ConflictPolicy>,
+    shared: &'a Shared,
     last_notify: Instant,
     sample_at: Instant,
     sample_bytes: u64,
+    /// Octets comptés pour le fichier en cours (recalés sur sa taille à la fin).
+    file_bytes: u64,
 }
 
 impl<'a> JobRun<'a> {
-    fn new(job: &'a TransferJob, src: Fs<'a>, dst: Fs<'a>, ctx: &'a WorkerCtx) -> Self {
+    fn new(job: &'a TransferJob, src: Fs<'a>, dst: Fs<'a>, ctx: &'a WorkerCtx, shared: &'a Shared) -> Self {
         let now = Instant::now();
         let same_place = job.src.same_place(&job.dst);
-        Self { job, src, dst, same_place, ctx, sticky: None, last_notify: now, sample_at: now, sample_bytes: 0 }
+        Self { job, src, dst, same_place, ctx, shared, last_notify: now, sample_at: now, sample_bytes: 0, file_bytes: 0 }
     }
 
     /// Les connexions utilisées répondent-elles encore ?
@@ -564,6 +610,7 @@ impl<'a> JobRun<'a> {
     }
 
     fn add_bytes(&mut self, n: u64) {
+        self.file_bytes += n;
         {
             let mut p = self.job.lock();
             p.done_bytes += n;
@@ -581,6 +628,7 @@ impl<'a> JobRun<'a> {
     /// Octets déjà présents (reprise d'un téléchargement) : comptés comme
     /// faits, sans fausser la vitesse affichée.
     fn skip_bytes(&mut self, n: u64) {
+        self.file_bytes += n;
         self.job.lock().done_bytes += n;
         self.sample_bytes += n;
         self.notify_throttled();
@@ -637,54 +685,140 @@ impl<'a> JobRun<'a> {
         self.sample_at = Instant::now();
         (self.ctx.notify)();
 
-        for op in ops {
+        // Dossiers d'abord (dans l'ordre : parents avant enfants), puis les
+        // fichiers, éventuellement plusieurs à la fois.
+        let (dirs, files): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(|o| matches!(o, Op::Dir(_)));
+        for op in dirs {
             self.check_cancel()?;
-            match op {
-                Op::Dir(dir) => {
-                    if let Err(msg) = self.ensure_dir(&dir) {
-                        self.record_error(msg);
-                    }
-                }
-                Op::File { src, dst, size, mtime, mode } => {
-                    self.job.lock().current = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let before = self.job.lock().done_bytes;
-                    let res = match (self.src, self.dst) {
-                        (from, Fs::Remote(to)) => self.put_file(from, to, &src, &dst, size, mtime, mode),
-                        (Fs::Remote(from), Fs::Local) => self.download_file(from, &src, &dst, size, mtime, mode),
-                        (Fs::Local, Fs::Local) => Err(FileError::Skip("Copie locale non prise en charge".into())),
-                    };
-                    // Recale la progression sur la taille annoncée du fichier.
-                    let account = |run: &mut Self| {
-                        let mut p = run.job.lock();
-                        p.done_bytes = before + size;
-                    };
-                    match res {
-                        Ok(true) => {
-                            account(self);
-                            self.job.lock().done_files += 1;
-                        }
-                        Ok(false) => {
-                            account(self);
-                            self.job.lock().skipped_files += 1;
-                        }
-                        Err(FileError::Cancelled) => return Err(JobError::Cancelled),
-                        Err(FileError::Skip(msg)) => {
-                            account(self);
-                            // Si la connexion est tombée, inutile de continuer.
-                            if !self.connections_alive() {
-                                return Err(JobError::Fatal(format!("{msg} (connexion perdue)")));
-                            }
-                            self.record_error(msg);
-                        }
-                    }
-                    self.notify_throttled();
-                }
+            if let Op::Dir(dir) = op
+                && let Err(msg) = self.ensure_dir(&dir)
+            {
+                self.record_error(msg);
             }
         }
+        let bytes: u64 = files.iter().map(|o| if let Op::File { size, .. } = o { *size } else { 0 }).sum();
+        let wanted = self.ctx.lanes.load(Ordering::Relaxed).clamp(1, MAX_LANES).min(files.len());
+        // Quelques petits fichiers : ouvrir d'autres connexions n'en vaut pas la peine.
+        let lanes = if wanted > 1 && (files.len() >= 4 || bytes >= 16 << 20) { self.open_lanes(wanted - 1) } else { Vec::new() };
+        self.job.lock().lanes = 1 + lanes.len();
+        let queue = Mutex::new(files.into_iter().collect::<VecDeque<Op>>());
+        let result = if lanes.is_empty() {
+            self.drain(&queue)
+        } else {
+            let (job, ctx, shared) = (self.job, self.ctx, self.shared);
+            let queue = &queue;
+            thread::scope(|s| {
+                let others: Vec<_> = lanes
+                    .iter()
+                    .map(|lane| {
+                        s.spawn(move || JobRun::new(job, Lane::fs(&lane.src), Lane::fs(&lane.dst), ctx, shared).drain(queue))
+                    })
+                    .collect();
+                let mut result = self.drain(queue);
+                for h in others {
+                    let r = h.join().unwrap_or_else(|_| Err(JobError::Fatal("erreur interne de transfert".into())));
+                    // Une erreur fatale l'emporte sur une annulation.
+                    if matches!(result, Ok(()) | Err(JobError::Cancelled)) && r.is_err() {
+                        result = r;
+                    }
+                }
+                result
+            })
+        };
+        for lane in lanes {
+            for c in [lane.src, lane.dst].into_iter().flatten() {
+                close(c);
+            }
+        }
+        result?;
         let errors = self.job.lock().errors.len();
         if errors > 0 {
             return Err(JobError::Fatal(format!("{errors} erreur(s) : voir le détail")));
         }
+        Ok(())
+    }
+
+    /// Connexions supplémentaires pour `n` voies de plus. Elles réutilisent les
+    /// identifiants des volets et ne posent jamais de question : si l'une
+    /// échoue, le travail continue avec les voies déjà ouvertes.
+    fn open_lanes(&self, n: usize) -> Vec<Lane> {
+        let open = |end: &TransferEnd| -> Result<Option<Connection>, ()> {
+            match &end.remote {
+                None => Ok(None),
+                Some(t) => ssh::connect(&t.params, &t.auth, &NoPrompt).map(Some).map_err(|_| ()),
+            }
+        };
+        let mut lanes = Vec::new();
+        for _ in 0..n {
+            if self.job.is_cancelled() {
+                break;
+            }
+            let Ok(src) = open(&self.job.src) else { break };
+            let Ok(dst) = open(&self.job.dst) else {
+                if let Some(c) = src {
+                    close(c);
+                }
+                break;
+            };
+            lanes.push(Lane { src, dst });
+        }
+        lanes
+    }
+
+    /// Transfère les fichiers de la file jusqu'à ce qu'elle soit vide (ou
+    /// qu'une autre voie s'arrête sur une erreur fatale).
+    fn drain(&mut self, queue: &Mutex<VecDeque<Op>>) -> Result<(), JobError> {
+        loop {
+            self.check_cancel()?;
+            if self.shared.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let Some(op) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { return Ok(()) };
+            if let Err(e) = self.run_file(op) {
+                if matches!(e, JobError::Fatal(_)) {
+                    self.shared.stop.store(true, Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    fn run_file(&mut self, op: Op) -> Result<(), JobError> {
+        let Op::File { src, dst, size, mtime, mode } = op else { return Ok(()) };
+        self.job.lock().current = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.file_bytes = 0;
+        let res = match (self.src, self.dst) {
+            (from, Fs::Remote(to)) => self.put_file(from, to, &src, &dst, size, mtime, mode),
+            (Fs::Remote(from), Fs::Local) => self.download_file(from, &src, &dst, size, mtime, mode),
+            (Fs::Local, Fs::Local) => Err(FileError::Skip("Copie locale non prise en charge".into())),
+        };
+        // Recale la progression sur la taille annoncée du fichier (les autres
+        // voies avancent en même temps : on corrige seulement sa part).
+        let account = |run: &mut Self| {
+            let mut p = run.job.lock();
+            p.done_bytes = p.done_bytes.saturating_sub(run.file_bytes) + size;
+            run.file_bytes = 0;
+        };
+        match res {
+            Ok(true) => {
+                account(self);
+                self.job.lock().done_files += 1;
+            }
+            Ok(false) => {
+                account(self);
+                self.job.lock().skipped_files += 1;
+            }
+            Err(FileError::Cancelled) => return Err(JobError::Cancelled),
+            Err(FileError::Skip(msg)) => {
+                account(self);
+                // Si la connexion est tombée, inutile de continuer.
+                if !self.connections_alive() {
+                    return Err(JobError::Fatal(format!("{msg} (connexion perdue)")));
+                }
+                self.record_error(msg);
+            }
+        }
+        self.notify_throttled();
         Ok(())
     }
 
@@ -811,8 +945,12 @@ impl<'a> JobRun<'a> {
         }
     }
 
+    fn sticky(&self) -> Option<ConflictPolicy> {
+        *self.shared.sticky.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn decide(&mut self, info: ConflictInfo) -> Decision {
-        let policy = match self.job.mode {
+        let mut policy = match self.job.mode {
             ConflictMode::Overwrite => ConflictPolicy::Overwrite,
             ConflictMode::Guarded { size, mtime } => {
                 if info.dst_size == size && info.dst_mtime == mtime {
@@ -821,10 +959,21 @@ impl<'a> JobRun<'a> {
                     ConflictPolicy::Ask
                 }
             }
-            ConflictMode::Policy => self
-                .sticky
-                .unwrap_or_else(|| *self.ctx.policy.lock().unwrap_or_else(|e| e.into_inner())),
+            ConflictMode::Policy => self.sticky().unwrap_or_else(|| *self.ctx.policy.lock().unwrap_or_else(|e| e.into_inner())),
         };
+        // Une question à la fois ; une autre voie a pu répondre « pour tous »
+        // pendant l'attente.
+        let _asking = (policy == ConflictPolicy::Ask).then(|| self.shared.asking.lock().unwrap_or_else(|e| e.into_inner()));
+        // « Annuler » répondu pendant l'attente : pas de nouvelle question.
+        if policy == ConflictPolicy::Ask && self.job.is_cancelled() {
+            return Decision::Cancel;
+        }
+        if policy == ConflictPolicy::Ask
+            && self.job.mode == ConflictMode::Policy
+            && let Some(p) = self.sticky()
+        {
+            policy = p;
+        }
         match policy {
             ConflictPolicy::Overwrite => Decision::Write,
             ConflictPolicy::Skip => Decision::Skip,
@@ -844,11 +993,11 @@ impl<'a> JobRun<'a> {
                     PromptReply::Conflict(ConflictChoice::Overwrite) => Decision::Write,
                     PromptReply::Conflict(ConflictChoice::Skip) => Decision::Skip,
                     PromptReply::Conflict(ConflictChoice::OverwriteAll) => {
-                        self.sticky = Some(ConflictPolicy::Overwrite);
+                        *self.shared.sticky.lock().unwrap_or_else(|e| e.into_inner()) = Some(ConflictPolicy::Overwrite);
                         Decision::Write
                     }
                     PromptReply::Conflict(ConflictChoice::SkipAll) => {
-                        self.sticky = Some(ConflictPolicy::Skip);
+                        *self.shared.sticky.lock().unwrap_or_else(|e| e.into_inner()) = Some(ConflictPolicy::Skip);
                         Decision::Skip
                     }
                     _ => Decision::Cancel,

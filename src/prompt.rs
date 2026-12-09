@@ -107,6 +107,17 @@ impl std::fmt::Debug for PromptRequest {
     }
 }
 
+/// Ne pose jamais de question (« Annuler » à tout) : pour les connexions
+/// d'appoint (surveillance, comparaison, transferts parallèles) qui doivent
+/// se contenter des identifiants déjà donnés.
+pub struct NoPrompt;
+
+impl Prompter for NoPrompt {
+    fn ask(&self, _kind: PromptKind) -> PromptReply {
+        PromptReply::Cancel
+    }
+}
+
 /// Canal par lequel le code réseau interroge l'utilisateur.
 pub trait Prompter: Send + Sync {
     /// Bloque jusqu'à la réponse.

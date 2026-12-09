@@ -248,8 +248,12 @@ pub struct Settings {
     /// Dossiers favoris sur cet ordinateur.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub local_bookmarks: Vec<String>,
-    /// Liste de gauche fixée : elle ne se masque pas à l'ouverture d'un onglet.
+    /// Liste de gauche fixée : elle ne se replie pas à l'ouverture d'un onglet.
     pub sidebar_pinned: bool,
+    /// Barre de surveillance (processeur, mémoire, disque) sous les terminaux SSH.
+    pub remote_monitor: bool,
+    /// Fichiers transférés en même temps (une connexion chacun).
+    pub parallel_transfers: usize,
 }
 
 /// Jeu de couleurs des terminaux.
@@ -306,6 +310,8 @@ impl Default for Settings {
             restore_tabs: true,
             local_bookmarks: Vec::new(),
             sidebar_pinned: false,
+            remote_monitor: true,
+            parallel_transfers: crate::transfer::DEFAULT_LANES,
         }
     }
 }
@@ -441,6 +447,9 @@ pub enum OpenTab {
         server: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
         active: bool,
+        /// Terminaux dans l'onglet (« ⊞ Scinder »), sur la même machine.
+        #[serde(default = "one", skip_serializing_if = "is_one")]
+        panes: usize,
     },
     /// Port série : configuration enregistrée, sinon le port seul.
     Serial {
@@ -463,6 +472,14 @@ impl OpenTab {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn one() -> usize {
+    1
+}
+
+fn is_one(n: &usize) -> bool {
+    *n == 1
 }
 
 impl Config {
@@ -812,7 +829,7 @@ mod tests {
                 terminal: true,
                 active: true,
             },
-            OpenTab::Terminal { server: None, active: false },
+            OpenTab::Terminal { server: None, active: false, panes: 3 },
             OpenTab::Serial { profile: Some(2), port: "/dev/ttyUSB0".into(), active: false },
             ],
             ..Config::default()

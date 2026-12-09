@@ -15,12 +15,13 @@ use crate::shell::{self, ShellEvent, ShellHandle};
 use crate::ssh::{AuthCache, ConnectParams};
 
 use super::status_dot;
-use super::terminal::{KeyOpts, Terminal};
+use super::terminal::{KeyOpts, TermPrefs, Terminal};
 
 /// Données affichées au plus par image : au-delà, la suite attend l'image
 /// suivante (l'interface reste fluide pendant un `cat` de gros fichier).
 const FRAME_BUDGET: usize = 1 << 20;
 
+#[derive(Clone)]
 pub enum TermTarget {
     Ssh(Box<ServerProfile>),
     /// Le shell de l'utilisateur, sur cette machine.
@@ -48,7 +49,7 @@ pub struct TermTab {
     auth: Arc<AuthCache>,
     handle: Option<ShellHandle>,
     pub state: TermState,
-    term: Terminal,
+    pub(super) term: Terminal,
     pub prompts: VecDeque<PromptRequest>,
     pub prompt_inputs: Vec<String>,
     pub prompt_fresh: bool,
@@ -58,6 +59,13 @@ pub struct TermTab {
     /// Envoi simultané : ce qui est tapé ici part aussi dans les autres
     /// terminaux marqués, et ce qui est tapé dans ceux-ci arrive ici.
     pub broadcast: bool,
+    /// Journal de la session (texte affiché, sans séquences d'échappement).
+    log: Option<crate::textlog::TextLog>,
+    /// Surveillance du serveur (terminal SSH) : relevés, dernier relevé, ou
+    /// raison de son absence (elle n'est plus retentée avant « Relancer »).
+    monitor: Option<crate::monitor::Monitor>,
+    stats: Option<crate::monitor::Stats>,
+    monitor_off: Option<String>,
 }
 
 /// Ce que l'application doit faire après l'affichage de l'onglet.
@@ -73,6 +81,8 @@ pub struct TermOutput {
     pub broadcast: Vec<u8>,
     /// Ouvrir la gestion des commandes enregistrées.
     pub manage_snippets: bool,
+    /// « ⊞ Scinder » : un terminal de plus sur la même machine, à côté.
+    pub split: bool,
 }
 
 /// Terminal affiché dans un onglet de fichiers, à côté des volets.
@@ -84,6 +94,9 @@ pub struct EmbedOpts<'a> {
     /// Dossier du volet correspondant, pour le bouton « cd ».
     pub cd_dir: Option<String>,
     pub position: TermPosition,
+    /// Volet d'un onglet de terminaux scindé (pas d'un onglet de fichiers) :
+    /// `Some(peut encore scinder)`.
+    pub split: Option<bool>,
 }
 
 pub enum EmbedAction {
@@ -128,15 +141,56 @@ impl TermTab {
             size: (80, 24),
             notify,
             broadcast: false,
+            log: None,
+            monitor: None,
+            stats: None,
+            monitor_off: None,
         };
         tab.start();
         tab
+    }
+
+    /// Démarre ou arrête le journal de la session.
+    fn toggle_log(&mut self) -> (String, bool) {
+        if let Some(log) = self.log.take() {
+            let msg = format!("Journal enregistré : {}", log.path.display());
+            drop(log);
+            return (msg, false);
+        }
+        let prefix = match &self.target {
+            TermTarget::Ssh(_) => "ssh",
+            _ => "local",
+        };
+        let dir = home_dir().join("oxyterm-logs");
+        match crate::textlog::TextLog::create(&dir, prefix, &self.name()) {
+            Ok(log) => {
+                let msg = format!("Session enregistrée dans {}", log.path.display());
+                self.log = Some(log);
+                (msg, false)
+            }
+            Err(e) => (format!("Journal impossible dans {} : {e}", dir.display()), true),
+        }
+    }
+
+    /// Nouveau terminal sur la même machine, avec les mêmes identifiants
+    /// (rien n'est redemandé).
+    pub fn sibling(&self, id: u64) -> TermTab {
+        TermTab::with_auth(
+            id,
+            self.target.clone(),
+            self.known_hosts.clone(),
+            self.connect_timeout,
+            self.auth.clone(),
+            self.notify.clone(),
+        )
     }
 
     /// Lance (ou relance) le shell.
     pub fn start(&mut self) {
         self.handle = None;
         self.prompts.clear();
+        self.stop_monitor();
+        self.monitor_off = None;
         let (cols, rows) = self.term.size();
         self.size = (cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
         let (cols, rows) = self.size;
@@ -164,6 +218,78 @@ impl TermTab {
         };
         self.handle = Some(handle);
         self.term.grab_focus();
+    }
+
+    fn stop_monitor(&mut self) {
+        self.monitor = None;
+        self.stats = None;
+    }
+
+    /// Lance la surveillance d'un terminal SSH ouvert, si elle est voulue.
+    fn ensure_monitor(&mut self, wanted: bool) {
+        if !wanted {
+            self.stop_monitor();
+            return;
+        }
+        let TermTarget::Ssh(profile) = &self.target else { return };
+        if self.monitor.is_some() || self.monitor_off.is_some() || self.state != TermState::Running {
+            return;
+        }
+        let params = ConnectParams {
+            profile: (**profile).clone(),
+            known_hosts: self.known_hosts.clone(),
+            connect_timeout: self.connect_timeout,
+            op_timeout: Duration::from_secs(30),
+        };
+        self.monitor = Some(crate::monitor::Monitor::spawn(params, self.auth.clone(), self.notify.clone()));
+    }
+
+    /// Barre de surveillance : processeur, mémoire, disque, charge.
+    fn monitor_bar(&self, ui: &mut Ui) {
+        use crate::fsentry::format_size;
+        let pct = |used: u64, total: u64| if total == 0 { 0.0 } else { used as f64 * 100.0 / total as f64 };
+        let color = |p: f64, ui: &Ui| {
+            if p >= 90.0 {
+                ui.visuals().error_fg_color
+            } else if p >= 70.0 {
+                Color32::from_rgb(230, 170, 40)
+            } else {
+                ui.visuals().weak_text_color()
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let Some(s) = &self.stats else {
+                ui.weak("📊 Surveillance du serveur…");
+                return;
+            };
+            if let Some(cpu) = s.cpu {
+                ui.label(RichText::new(format!("Processeur {cpu:.0} %")).small().color(color(cpu, ui)))
+                    .on_hover_text(format!("{} cœur(s)", s.cores));
+            }
+            let mem = pct(s.mem_used(), s.mem_total);
+            ui.label(
+                RichText::new(format!("Mémoire {} / {} ({mem:.0} %)", format_size(s.mem_used()), format_size(s.mem_total)))
+                    .small()
+                    .color(color(mem, ui)),
+            );
+            if s.disk_total > 0 {
+                let disk = pct(s.disk_used, s.disk_total);
+                ui.label(
+                    RichText::new(format!("Disque / {disk:.0} % ({} / {})", format_size(s.disk_used), format_size(s.disk_total)))
+                        .small()
+                        .color(color(disk, ui)),
+                );
+            }
+            let load_hot = s.cores > 0 && s.load[0] > s.cores as f64;
+            ui.label(
+                RichText::new(format!("Charge {:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]))
+                    .small()
+                    .color(if load_hot { Color32::from_rgb(230, 170, 40) } else { ui.visuals().weak_text_color() }),
+            )
+            .on_hover_text("Charge moyenne sur 1, 5 et 15 minutes");
+            ui.label(RichText::new(format!("En marche depuis {}", crate::monitor::format_uptime(s.uptime))).small().weak());
+        });
     }
 
     /// Ferme la session (l'onglet reste, « Relancer » en ouvre une autre).
@@ -263,6 +389,12 @@ impl TermTab {
                     budget = budget.saturating_sub(d.len());
                     self.term.feed(&d);
                     fed = true;
+                    if let Some(log) = &mut self.log
+                        && let Err(e) = log.write(&d)
+                    {
+                        flashes.push((format!("Journal {} interrompu : {e}", log.path.display()), true));
+                        self.log = None;
+                    }
                 }
                 Ok(ShellEvent::Status(s)) => {
                     if matches!(self.state, TermState::Starting(_)) {
@@ -283,11 +415,28 @@ impl TermTab {
             }
         }
         if fed {
+            if let Some(log) = &mut self.log {
+                log.flush();
+            }
             h.resume();
             let replies = self.term.take_replies();
             h.write(&replies);
         }
+        if let Some(m) = &self.monitor {
+            for ev in m.events.try_iter().collect::<Vec<_>>() {
+                match ev {
+                    crate::monitor::MonitorEvent::Stats(s) => self.stats = Some(s),
+                    crate::monitor::MonitorEvent::Unavailable(why) => {
+                        self.monitor_off = Some(why);
+                        self.monitor = None;
+                        self.stats = None;
+                        break;
+                    }
+                }
+            }
+        }
         if let Some(e) = ended {
+            self.stop_monitor();
             self.handle = None;
             self.prompts.clear();
             if let Some(msg) = &e {
@@ -379,6 +528,26 @@ impl TermTab {
                 self.term.clear();
                 self.term.grab_focus();
             }
+            let (icon, text, tip) = match &self.log {
+                Some(l) => ("⏹", "Arrêter le journal", format!("Session enregistrée dans {}", l.path.display())),
+                None => ("⏺", "Journal", "Enregistre la session (texte affiché) dans un fichier de ~/oxyterm-logs".to_string()),
+            };
+            let resp = ui.add(egui::Button::new(if compact { icon.to_string() } else { format!("{icon} {text}") }).selected(self.log.is_some()));
+            if resp.on_hover_text(tip).clicked() {
+                out.flash = Some(self.toggle_log());
+            }
+            if matches!(self.target, TermTarget::Ssh(_)) {
+                let mut prefs = TermPrefs::get(ui.ctx());
+                let tip = match &self.monitor_off {
+                    Some(why) if prefs.monitor => format!("Surveillance indisponible pour ce serveur : {why}"),
+                    _ => "Barre de surveillance du serveur : processeur, mémoire, disque, charge (tous les terminaux SSH)".into(),
+                };
+                let label = if compact { "📊".to_string() } else { "📊 Surveillance".to_string() };
+                if ui.add(egui::Button::new(label).selected(prefs.monitor)).on_hover_text(tip).clicked() {
+                    prefs.monitor = !prefs.monitor;
+                    prefs.set(ui.ctx());
+                }
+            }
             let mut snippet: Option<Vec<u8>> = None;
             match super::snippets::menu(ui, compact, self.is_running(), b"\r") {
                 Some(super::snippets::Pick::Send(bytes)) => snippet = Some(bytes),
@@ -406,16 +575,33 @@ impl TermTab {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(e) = &embed {
-                    if ui.small_button("🗙").on_hover_text("Fermer le terminal (la session est terminée)").clicked() {
+                    let tip = if e.split.is_some() { "Fermer ce terminal" } else { "Fermer le terminal (la session est terminée)" };
+                    if ui.small_button("🗙").on_hover_text(tip).clicked() {
                         out.embed.push(EmbedAction::Close);
                     }
-                    let (icon, tip) = match e.position {
-                        TermPosition::Right => ("⬇", "Placer le terminal sous les volets"),
-                        TermPosition::Bottom => ("➡", "Placer le terminal à droite des volets"),
-                    };
-                    if ui.small_button(icon).on_hover_text(tip).clicked() {
-                        out.embed.push(EmbedAction::TogglePosition);
+                    if e.split.is_none() {
+                        let (icon, tip) = match e.position {
+                            TermPosition::Right => ("⬇", "Placer le terminal sous les volets"),
+                            TermPosition::Bottom => ("➡", "Placer le terminal à droite des volets"),
+                        };
+                        if ui.small_button(icon).on_hover_text(tip).clicked() {
+                            out.embed.push(EmbedAction::TogglePosition);
+                        }
                     }
+                }
+                // Onglet de terminaux : un terminal de plus à côté (4 au plus).
+                let can_split = match &embed {
+                    None => Some(true),
+                    Some(e) => e.split,
+                };
+                if let Some(enabled) = can_split
+                    && ui
+                        .add_enabled(enabled, egui::Button::new("⊞").small())
+                        .on_hover_text("Scinder : un terminal de plus sur la même machine, dans cet onglet")
+                        .on_disabled_hover_text("4 terminaux au plus par onglet")
+                        .clicked()
+                {
+                    out.split = true;
                 }
                 let (c, r) = self.term.size();
                 ui.weak(format!("{c}×{r}")).on_hover_text(
@@ -427,7 +613,18 @@ impl TermTab {
         });
         ui.add_space(2.0);
 
-        let typed = self.term.show(ui, KeyOpts { enter: b"\r", ctrl_v_pastes: false });
+        let prefs = TermPrefs::get(ui.ctx());
+        self.ensure_monitor(prefs.monitor);
+        let keys = KeyOpts { enter: b"\r", ctrl_v_pastes: false };
+        let typed = if self.monitor.is_some() {
+            let h = ui.spacing().interact_size.y + 2.0;
+            let size = egui::vec2(ui.available_width(), (ui.available_height() - h).max(40.0));
+            let typed = ui.allocate_ui(size, |ui| self.term.show(ui, keys)).inner;
+            self.monitor_bar(ui);
+            typed
+        } else {
+            self.term.show(ui, keys)
+        };
         // Session terminée : Entrée en ouvre une nouvelle.
         if self.handle.is_none() && matches!(self.state, TermState::Ended(_)) && typed.contains(&b'\r') {
             self.term.feed(b"\r\n");

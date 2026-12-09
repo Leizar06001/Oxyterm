@@ -331,6 +331,7 @@ pub struct PrefsForm {
     pub restore_tabs: bool,
     pub font_size: f32,
     pub theme: TermTheme,
+    pub lanes: usize,
     pub error: Option<String>,
 }
 
@@ -343,6 +344,7 @@ impl PrefsForm {
             restore_tabs: settings.restore_tabs,
             font_size: settings.terminal_font_size,
             theme: settings.terminal_theme,
+            lanes: settings.parallel_transfers,
             error: None,
         }
     }
@@ -365,6 +367,135 @@ pub enum Dialog {
     About { config: PathBuf },
     /// Commandes enregistrées, modifiées dans le dialogue.
     Snippets(Vec<Snippet>),
+    /// Export ou import de la configuration (`import` : sens).
+    Portable(Box<PortableForm>),
+    /// Création ou installation d'une clé SSH.
+    Key(Box<super::keys::KeyForm>),
+}
+
+/// Formulaire d'export ou d'import de la configuration.
+pub struct PortableForm {
+    pub import: bool,
+    pub path: String,
+    pub parts: crate::portable::Parts,
+    /// Fichiers proposés (exports trouvés dans le dossier personnel…).
+    pub candidates: Vec<PathBuf>,
+    /// Contenu du fichier choisi (import), ou erreur de lecture.
+    pub preview: Option<Result<String, String>>,
+    pub error: Option<String>,
+    /// Configuration en cours : jamais remplacée par un export.
+    config_path: PathBuf,
+    /// Export : remplacement d'un fichier existant confirmé (second clic).
+    overwrite_ok: Option<PathBuf>,
+}
+
+impl PortableForm {
+    pub fn export(home: &std::path::Path, config_path: &std::path::Path) -> Self {
+        Self {
+            import: false,
+            path: crate::portable::default_export_path(home).display().to_string(),
+            parts: crate::portable::Parts::ALL,
+            candidates: Vec::new(),
+            preview: None,
+            error: None,
+            config_path: config_path.to_path_buf(),
+            overwrite_ok: None,
+        }
+    }
+
+    pub fn import(home: &std::path::Path, config_path: &std::path::Path) -> Self {
+        let candidates = crate::portable::candidates(home);
+        let mut f = Self {
+            import: true,
+            path: candidates.first().map(|p| p.display().to_string()).unwrap_or_default(),
+            parts: crate::portable::Parts::ALL,
+            candidates,
+            preview: None,
+            error: None,
+            config_path: config_path.to_path_buf(),
+            overwrite_ok: None,
+        };
+        f.refresh_preview();
+        f
+    }
+
+    fn refresh_preview(&mut self) {
+        let path = crate::config::expand_tilde(self.path.trim());
+        self.preview = (!self.path.trim().is_empty())
+            .then(|| crate::portable::read(&path).map(|b| b.summary()).map_err(|e| format!("{e:#}")));
+    }
+}
+
+fn portable_form(ui: &mut Ui, f: &mut PortableForm) -> DialogResult {
+    ui.heading(if f.import { "Importer une configuration" } else { "Exporter la configuration" });
+    ui.add_space(6.0);
+    ui.label(if f.import {
+        "Ajoute les serveurs, tunnels, configurations série et commandes d'un export (ou du config.toml d'un \
+         autre ordinateur). Ce qui existe déjà ici n'est pas modifié."
+    } else {
+        "Pour retrouver vos serveurs sur un autre ordinateur : Fichier > Importer une configuration… là-bas. \
+         Aucun mot de passe n'est exporté (il n'y en a jamais dans la configuration)."
+    });
+    ui.add_space(8.0);
+    ui.label(RichText::new("Fichier").strong());
+    let resp = ui.add(TextEdit::singleline(&mut f.path).desired_width(f32::INFINITY));
+    if f.import && resp.changed() {
+        f.refresh_preview();
+    }
+    if f.import && !f.candidates.is_empty() {
+        ui.label(RichText::new("Trouvés :").small().weak());
+        let mut chosen = None;
+        for c in &f.candidates {
+            if ui.selectable_label(f.path == c.display().to_string(), c.display().to_string()).clicked() {
+                chosen = Some(c.display().to_string());
+            }
+        }
+        if let Some(c) = chosen {
+            f.path = c;
+            f.refresh_preview();
+        }
+    }
+    match &f.preview {
+        Some(Ok(summary)) => {
+            ui.label(RichText::new(format!("Contenu : {summary}")).color(Color32::from_rgb(90, 180, 90)));
+        }
+        Some(Err(e)) => {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+        None => {}
+    }
+    ui.add_space(8.0);
+    ui.label(RichText::new(if f.import { "Importer" } else { "Exporter" }).strong());
+    ui.checkbox(&mut f.parts.servers, "Serveurs SSH (avec leurs rebonds) et tunnels");
+    ui.checkbox(&mut f.parts.serial, "Configurations série");
+    ui.checkbox(&mut f.parts.snippets, "Commandes enregistrées");
+    if let Some(err) = &f.error {
+        ui.colored_label(ui.visuals().error_fg_color, err);
+    }
+    ui.add_space(8.0);
+    let mut r = DialogResult::Keep;
+    ui.horizontal(|ui| {
+        let label = if f.import { "📥 Importer" } else { "💾 Exporter" };
+        let ready = f.parts.any() && !f.path.trim().is_empty() && (!f.import || matches!(f.preview, Some(Ok(_))));
+        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+            let path = crate::config::expand_tilde(f.path.trim());
+            let same = |a: &std::path::Path, b: &std::path::Path| {
+                a == b || a.canonicalize().ok().is_some_and(|a| b.canonicalize().ok().is_some_and(|b| a == b))
+            };
+            if !f.import && same(&path, &f.config_path) {
+                f.error = Some("C'est le fichier de configuration d'Oxyterm : choisissez un autre nom.".into());
+            } else if !f.import && path.exists() && f.overwrite_ok.as_ref() != Some(&path) {
+                f.error = Some(format!("{} existe déjà : cliquez de nouveau sur « Exporter » pour le remplacer.", path.display()));
+                f.overwrite_ok = Some(path);
+            } else {
+                r = DialogResult::Portable { import: f.import, path, parts: f.parts };
+            }
+        }
+        if ui.button("Annuler").clicked() {
+            r = DialogResult::Close;
+        }
+    });
+    r
 }
 
 pub enum DialogResult {
@@ -372,7 +503,7 @@ pub enum DialogResult {
     Close,
     SaveSnippets(Vec<Snippet>),
     SaveServer { profile: ServerProfile, connect: bool },
-    SavePreferences { editor: String, timeout: u64, check_updates: bool, font_size: f32, theme: TermTheme, restore_tabs: bool },
+    SavePreferences { editor: String, timeout: u64, check_updates: bool, font_size: f32, theme: TermTheme, restore_tabs: bool, lanes: usize },
     DeleteServer(u64),
     Mkdir { tab: u64, side: Side, path: PathBuf },
     Rename { tab: u64, side: Side, from: PathBuf, to: PathBuf },
@@ -382,6 +513,8 @@ pub enum DialogResult {
     DeleteTunnel(u64),
     SaveSerial { profile: SerialProfile, open: bool, tab: Option<u64> },
     DeleteSerial(u64),
+    Portable { import: bool, path: PathBuf, parts: crate::portable::Parts },
+    Key { server: Option<u64>, key: super::keys::KeyChoice },
     Quit,
 }
 
@@ -541,6 +674,12 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                     ui.label("Délai de connexion (s)");
                     ui.add(TextEdit::singleline(&mut form.timeout).desired_width(60.0));
                     ui.end_row();
+                    ui.label("Transferts simultanés");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut form.lanes).range(1..=crate::transfer::MAX_LANES).suffix(" fichier(s)"));
+                        ui.weak("à la fois (une connexion chacun ; 1 : un par un)");
+                    });
+                    ui.end_row();
                     ui.label("Terminal : couleurs");
                     egui::ComboBox::from_id_salt("prefs-theme").selected_text(form.theme.label()).show_ui(ui, |ui| {
                         for t in TermTheme::ALL {
@@ -577,6 +716,7 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                                     font_size: form.font_size.round(),
                                     theme: form.theme,
                                     restore_tabs: form.restore_tabs,
+                                    lanes: form.lanes,
                                 };
                             }
                             _ => form.error = Some("Délai : nombre de secondes entre 1 et 600.".into()),
@@ -623,6 +763,8 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 r
             }
             Dialog::Snippets(list) => snippets_form(ui, list),
+            Dialog::Portable(form) => portable_form(ui, form),
+            Dialog::Key(form) => super::keys::key_form(ui, form),
             Dialog::About { config } => {
                 ui.heading("Oxyterm");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
