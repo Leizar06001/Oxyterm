@@ -2610,7 +2610,9 @@ mod tests {
         let text = format!(
             "[settings]\ncheck_updates = false\nrestore_tabs = false\nknown_hosts = \"{}\"\n\n\
              [[server]]\nid = 1\nname = \"injoignable\"\nhost = \"127.0.0.1\"\nport = 1\n",
-            dir.join("known_hosts").display()
+            // Barres obliques : sous Windows, « \ » serait une séquence
+            // d'échappement dans une chaîne TOML.
+            dir.join("known_hosts").display().to_string().replace('\\', "/")
         );
         std::fs::write(&config, text).unwrap();
         // SAFETY : seul test à lire ces variables, avant la création de l'application.
