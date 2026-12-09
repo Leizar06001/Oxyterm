@@ -126,12 +126,18 @@ struct DebugOpts {
     start: Instant,
 }
 
+/// Largeur du bandeau d'icônes de la liste de gauche repliée.
+const SIDEBAR_STRIP: f32 = 34.0;
+
 /// Message pour la barre d'état : (texte, erreur ?).
 type Flash = (String, bool);
 
 pub struct OxyApp {
     config: Config,
     config_path: PathBuf,
+    /// Configuration illisible qui n'a pas pu être mise de côté : rien n'est
+    /// enregistré, pour ne pas l'écraser.
+    config_locked: bool,
     tabs: Vec<SessionTab>,
     /// `None` = page d'accueil (ou des tunnels, voir `tunnels_page`).
     active: Option<usize>,
@@ -145,6 +151,8 @@ pub struct OxyApp {
     dialog: Option<Dialog>,
     /// Onglet affiché dans la liste de gauche.
     side_tab: SideTab,
+    /// Liste de gauche dépliée (sinon : bandeau d'icônes).
+    sidebar_open: bool,
     /// Recherches de la liste de gauche (une par onglet).
     server_filter: String,
     serial_filter: String,
@@ -183,14 +191,31 @@ impl OxyApp {
 
         let config_path = Config::default_path();
         let migrated = Config::migrate_legacy(&config_path);
+        let mut config_locked = false;
         let (config, flash) = match Config::load(&config_path) {
             Ok(c) => (c, migrated.map(|m| (m, false, Instant::now()))),
-            Err(e) => (Config::default(), Some((format!("{e:#}"), true, Instant::now()))),
+            // Fichier illisible : il est mis de côté avant tout enregistrement,
+            // sinon la configuration vide utilisée à sa place l'écraserait.
+            Err(e) => {
+                let msg = match Config::set_aside(&config_path) {
+                    Ok(aside) => format!(
+                        "{e:#}\nCe fichier a été mis de côté sous {} : corrigez-le puis remettez-le à sa place.",
+                        aside.display()
+                    ),
+                    Err(err) => {
+                        config_locked = true;
+                        format!("{e:#}\nMise de côté impossible ({err}) : aucun réglage ne sera enregistré.")
+                    }
+                };
+                eprintln!("oxyterm : {msg}");
+                (Config::default(), Some((msg, true, Instant::now())))
+            }
         };
 
         let mut app = Self {
             config,
             config_path,
+            config_locked,
             tabs: Vec::new(),
             active: None,
             tunnels: Tunnels::new(notify.clone()),
@@ -199,6 +224,7 @@ impl OxyApp {
             active_console: None,
             dialog: None,
             side_tab: SideTab::Ssh,
+            sidebar_open: true,
             server_filter: String::new(),
             serial_filter: String::new(),
             tunnel_filter: String::new(),
@@ -271,6 +297,9 @@ impl OxyApp {
     fn save_config(&mut self) {
         // Serveurs ajoutés, modifiés ou supprimés : rebonds à jour.
         self.config.resolve_jumps();
+        if self.config_locked {
+            return;
+        }
         if let Err(e) = self.config.save(&self.config_path) {
             self.set_flash(format!("Enregistrement impossible : {e:#}"), true);
         }
@@ -401,6 +430,24 @@ impl OxyApp {
         let tab = SessionTab::new(id, left, right, &self.config.settings, self.notify.clone());
         self.tabs.push(tab);
         self.show_session(self.tabs.len() - 1);
+        self.tab_opened();
+    }
+
+    /// Un onglet vient d'être ouvert : la liste de gauche se replie, sauf si
+    /// elle est fixée.
+    fn tab_opened(&mut self) {
+        if !self.config.settings.sidebar_pinned {
+            self.sidebar_open = false;
+        }
+    }
+
+    /// Déplie la liste de gauche sur un onglet (SSH, série, tunnels).
+    fn open_sidebar(&mut self, tab: SideTab) {
+        self.sidebar_open = true;
+        if tab == SideTab::Serial && self.side_tab != tab {
+            self.ports = crate::serial::list_ports();
+        }
+        self.side_tab = tab;
     }
 
     fn show_home(&mut self) {
@@ -432,6 +479,7 @@ impl OxyApp {
         self.next_tab_id += 1;
         self.consoles.push(Console::Serial(SerialTab::new(id, self.config.settings.serial.clone(), self.notify.clone())));
         self.show_console(self.consoles.len() - 1);
+        self.tab_opened();
     }
 
     /// Ouvre une configuration série enregistrée et s'y connecte si le port est branché.
@@ -445,6 +493,7 @@ impl OxyApp {
         }
         self.consoles.push(Console::Serial(tab));
         self.show_console(self.consoles.len() - 1);
+        self.tab_opened();
     }
 
     /// Ouvre un port détecté avec les derniers réglages utilisés.
@@ -459,6 +508,7 @@ impl OxyApp {
         self.save_config();
         self.consoles.push(Console::Serial(tab));
         self.show_console(self.consoles.len() - 1);
+        self.tab_opened();
     }
 
     /// Formulaire d'une nouvelle configuration série (derniers réglages, port éventuel).
@@ -497,6 +547,7 @@ impl OxyApp {
         self.next_tab_id += 1;
         self.consoles.push(Console::Shell(TermTab::new(id, target, &self.config.settings, self.notify.clone())));
         self.show_console(self.consoles.len() - 1);
+        self.tab_opened();
     }
 
     /// Tous les terminaux (onglets et terminaux à côté des fichiers).
@@ -726,6 +777,15 @@ impl OxyApp {
             }).response);
             bar.push(ui.menu_button("Affichage", |ui| {
                 if ui.checkbox(&mut self.config.settings.show_hidden, "Afficher les fichiers cachés").changed() {
+                    self.save_config();
+                }
+                ui.separator();
+                ui.checkbox(&mut self.sidebar_open, "Liste de gauche (serveurs, série, tunnels)");
+                if ui
+                    .checkbox(&mut self.config.settings.sidebar_pinned, "Fixer la liste de gauche")
+                    .on_hover_text("Fixée, elle ne se replie pas à l'ouverture d'un onglet")
+                    .changed()
+                {
                     self.save_config();
                 }
                 ui.separator();
@@ -1930,11 +1990,21 @@ impl eframe::App for OxyApp {
             });
         });
 
-        egui::Panel::left("servers")
-            .resizable(true)
-            .default_size(240.0)
-            .size_range(200.0..=450.0)
-            .show(ui, |ui| self.side_panel(ui));
+        // Liste de gauche, ou bandeau d'icônes quand elle est repliée.
+        let collapsed = egui::Panel::left("servers-collapsed").resizable(true).exact_size(SIDEBAR_STRIP);
+        let expanded = egui::Panel::left("servers").resizable(true).default_size(240.0).size_range(200.0..=450.0);
+        let mut open = self.sidebar_open;
+        egui::Panel::show_switched(ui, &mut open, collapsed, expanded, |ui, expanded| {
+            if expanded {
+                self.side_panel(ui);
+            } else {
+                self.sidebar_strip(ui);
+            }
+        });
+        // Repliée ou dépliée en tirant son bord : comme un clic sur ses boutons.
+        if open != self.sidebar_open {
+            self.sidebar_open = open;
+        }
 
         // Transferts et journal : pour un onglet de fichiers ou la page des tunnels.
         if self.active_console.is_none() && (self.active.is_some() || self.tunnels_page) {
@@ -1991,7 +2061,9 @@ impl eframe::App for OxyApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.config.open_tabs = if self.config.settings.restore_tabs { self.snapshot_tabs() } else { Vec::new() };
-        if let Err(e) = self.config.save(&self.config_path) {
+        if !self.config_locked
+            && let Err(e) = self.config.save(&self.config_path)
+        {
             eprintln!("oxyterm : enregistrement des onglets ouverts impossible : {e:#}");
         }
         if let Some(r) = self.relaunch.take()

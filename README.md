@@ -12,7 +12,9 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   configuration. Le bouton « ➕ » de la barre d'onglets propose les mêmes choix partout.
 - **Liste de gauche à onglets** : « SSH » (serveurs), « Série » (configurations enregistrées et
   ports détectés, avec une pastille verte quand l'appareil est branché) et « Tunnels » (état,
-  démarrage et arrêt d'un clic). Chacun a sa recherche et son menu contextuel.
+  démarrage et arrêt d'un clic). Chacun a sa recherche et son menu contextuel. La liste se
+  replie d'elle-même à l'ouverture d'un onglet en un bandeau d'icônes (», 🖧, 🔌, 🔀) qui la
+  rouvre ; « « » la replie à la main, « 📌 » la fixe (elle ne se replie plus d'elle-même).
 - **Gestionnaire de serveurs** : ajout, modification, duplication, suppression, groupes, recherche.
   Import en lecture seule des hôtes de `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`,
   `ProxyJump`).
@@ -247,6 +249,7 @@ noms de fichiers (`src/update.rs`) : les changer des deux côtés à la fois.
 | Masquer le volet local | bouton « 💻 Volet local » (terminal affiché, un volet local et un serveur) |
 | Largeur des volets | glisser la poignée ; double-clic : parts égales |
 | Changer d'onglet | Ctrl+Tab, Ctrl+Maj+Tab ; clic du milieu ferme un onglet |
+| Liste de gauche | « « » la replie, « » » ou une icône du bandeau la rouvre, « 📌 » la fixe ; aussi dans le menu Affichage |
 | Ne plus taper le mot de passe | cocher « Mémoriser dans le trousseau du système » à la prochaine connexion |
 | Créer un tunnel | onglet « Tunnels » à gauche → ➕, ou clic droit sur un serveur |
 | Terminal SSH | accueil, ➕, ou clic droit sur un serveur → « Terminal SSH » |
@@ -269,7 +272,9 @@ déposés partent vers le volet serveur actif.
 `~/.config/oxyterm/config.toml` sous Linux, `~/Library/Application Support/oxyterm/config.toml`
 sous macOS, `%APPDATA%\oxyterm\config\config.toml` sous Windows (Aide → À propos affiche le
 chemin ; droits 0600). Aucun secret n'y est enregistré : les mots de passe mémorisés sont dans le
-trousseau du système.
+trousseau du système. Si le fichier est illisible (erreur de syntaxe après une modification à la
+main), il est renommé en `config.toml.invalide-AAAAMMJJ-HHMMSS` au lieu d'être écrasé : corrigez-le
+puis remettez-le à sa place.
 
 ```toml
 [settings]
@@ -282,6 +287,7 @@ check_updates = true           # recherche d'une nouvelle version sur GitHub au 
 restore_tabs = true            # rouvrir au lancement les onglets ouverts à la fermeture
 terminal_font_size = 13.0
 terminal_theme = "dark"        # dark | light | solarized | gruvbox
+sidebar_pinned = false         # true : la liste de gauche ne se replie pas à l'ouverture d'un onglet
 # known_hosts = "/chemin/vers/known_hosts"   # défaut : ~/.ssh/known_hosts
 
 [[server]]

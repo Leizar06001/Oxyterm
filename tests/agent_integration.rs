@@ -13,6 +13,27 @@ use common::{AutoPrompter, params, start_sshd_with};
 use oxyterm::shell::{self, ShellEvent};
 use oxyterm::ssh::{self, AuthCache};
 
+/// Arrête l'agent jetable à la fin du test, même en cas d'échec.
+struct AgentGuard(i32);
+
+impl Drop for AgentGuard {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0, libc::SIGTERM) };
+    }
+}
+
+/// Numéro du processus de l'agent dans la sortie de `ssh-agent`
+/// (`SSH_AGENT_PID=1234; export SSH_AGENT_PID;`, après un saut de ligne).
+fn agent_pid(stdout: &str) -> Option<i32> {
+    stdout.split(['=', ';']).skip_while(|s| s.trim() != "SSH_AGENT_PID").nth(1).and_then(|p| p.trim().parse().ok())
+}
+
+#[test]
+fn agent_pid_is_found() {
+    let out = "SSH_AUTH_SOCK=/tmp/a/agent.sock; export SSH_AUTH_SOCK;\nSSH_AGENT_PID=4242; export SSH_AGENT_PID;\necho Agent pid 4242;\n";
+    assert_eq!(agent_pid(out), Some(4242));
+}
+
 #[test]
 fn agent_is_forwarded_to_the_terminal() {
     if !common::sshd_available() {
@@ -27,11 +48,7 @@ fn agent_is_forwarded_to_the_terminal() {
     let sock = dir.join("agent.sock");
     let out = Command::new("ssh-agent").arg("-a").arg(&sock).output().expect("ssh-agent");
     assert!(out.status.success());
-    let pid: Option<i32> = String::from_utf8_lossy(&out.stdout)
-        .split(['=', ';'])
-        .skip_while(|s| *s != "SSH_AGENT_PID")
-        .nth(1)
-        .and_then(|p| p.trim().parse().ok());
+    let _agent = AgentGuard(agent_pid(&String::from_utf8_lossy(&out.stdout)).expect("pid de ssh-agent"));
     let added = Command::new("ssh-add").arg(dir.join("client_key")).env("SSH_AUTH_SOCK", &sock).output().unwrap();
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
     // SAFETY : seul test de ce fichier, avant tout thread qui lirait l'environnement.
@@ -63,10 +80,8 @@ fn agent_is_forwarded_to_the_terminal() {
     };
     let with = run(true);
     let without = run(false);
-    if let Some(pid) = pid {
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-    }
     server.kill_all();
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(with.contains("oxyterm-test"), "clé de l'agent invisible sur le serveur :\n{with}");
     assert!(!without.contains("oxyterm-test"), "agent visible sans transfert :\n{without}");
 }

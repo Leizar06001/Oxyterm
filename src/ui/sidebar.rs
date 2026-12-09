@@ -40,27 +40,76 @@ enum SerialAction {
 
 impl OxyApp {
     pub(super) fn side_panel(&mut self, ui: &mut Ui) {
+        let mut select = None;
         ui.horizontal(|ui| {
-            let n = self.tunnels.running_count();
-            let tunnels = if n > 0 { format!("🔀 Tunnels ({n})") } else { "🔀 Tunnels".into() };
-            for (tab, label, tip) in [
-                (SideTab::Ssh, "🖧 SSH".to_string(), "Serveurs SSH : fichiers (SFTP) et terminal"),
-                (SideTab::Serial, "🔌 Série".to_string(), "Ports série : configurations enregistrées et ports détectés"),
-                (SideTab::Tunnels, tunnels, "Tunnels SSH : redirections de ports et proxy SOCKS"),
-            ] {
-                if ui.selectable_label(self.side_tab == tab, label).on_hover_text(tip).clicked() && self.side_tab != tab {
-                    self.side_tab = tab;
-                    if tab == SideTab::Serial {
-                        self.ports = crate::serial::list_ports();
-                    }
+            // Boutons de droite d'abord : ils restent visibles dans une liste étroite.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("«").on_hover_text("Replier la liste (Affichage > Liste de gauche)").clicked() {
+                    self.sidebar_open = false;
                 }
-            }
+                let pinned = self.config.settings.sidebar_pinned;
+                let tip = if pinned {
+                    "Fixée : reste ouverte à l'ouverture d'un onglet. Cliquer pour qu'elle se replie d'elle-même."
+                } else {
+                    "Se replie à l'ouverture d'un onglet. Cliquer pour la fixer."
+                };
+                if ui.selectable_label(pinned, "📌").on_hover_text(tip).clicked() {
+                    self.config.settings.sidebar_pinned = !pinned;
+                    self.save_config();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let n = self.tunnels.running_count();
+                    let tunnels = if n > 0 { format!("🔀 Tunnels ({n})") } else { "🔀 Tunnels".into() };
+                    for (tab, label, tip) in [
+                        (SideTab::Ssh, "🖧 SSH".to_string(), "Serveurs SSH : fichiers (SFTP) et terminal"),
+                        (SideTab::Serial, "🔌 Série".to_string(), "Ports série : configurations enregistrées et ports détectés"),
+                        (SideTab::Tunnels, tunnels, "Tunnels SSH : redirections de ports et proxy SOCKS"),
+                    ] {
+                        if ui.selectable_label(self.side_tab == tab, label).on_hover_text(tip).clicked() {
+                            select = Some(tab);
+                        }
+                    }
+                });
+            });
         });
+        if let Some(tab) = select {
+            self.open_sidebar(tab);
+        }
         ui.separator();
         match self.side_tab {
             SideTab::Ssh => self.servers_panel(ui),
             SideTab::Serial => self.serial_panel(ui),
             SideTab::Tunnels => self.tunnels_panel(ui),
+        }
+    }
+
+    /// Liste repliée : un bandeau d'icônes qui la rouvre sur l'onglet voulu.
+    pub(super) fn sidebar_strip(&mut self, ui: &mut Ui) {
+        let mut select = None;
+        ui.vertical_centered(|ui| {
+            ui.add_space(2.0);
+            if ui.button("»").on_hover_text("Déplier la liste de gauche").clicked() {
+                select = Some(self.side_tab);
+            }
+            ui.add_space(6.0);
+            let n = self.tunnels.running_count();
+            let tunnels = if n > 0 { format!("Tunnels SSH ({n} actif(s))") } else { "Tunnels SSH".into() };
+            for (tab, icon, tip) in [
+                (SideTab::Ssh, "🖧", "Serveurs SSH".to_string()),
+                (SideTab::Serial, "🔌", "Ports série".to_string()),
+                (SideTab::Tunnels, "🔀", tunnels),
+            ] {
+                if ui.selectable_label(false, egui::RichText::new(icon).size(16.0)).on_hover_text(tip).clicked() {
+                    select = Some(tab);
+                }
+            }
+            if self.config.settings.sidebar_pinned {
+                ui.add_space(6.0);
+                ui.label("📌").on_hover_text("Liste fixée : elle ne se repliera pas d'elle-même");
+            }
+        });
+        if let Some(tab) = select {
+            self.open_sidebar(tab);
         }
     }
 

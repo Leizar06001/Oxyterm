@@ -248,6 +248,8 @@ pub struct Settings {
     /// Dossiers favoris sur cet ordinateur.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub local_bookmarks: Vec<String>,
+    /// Liste de gauche fixée : elle ne se masque pas à l'ouverture d'un onglet.
+    pub sidebar_pinned: bool,
 }
 
 /// Jeu de couleurs des terminaux.
@@ -303,6 +305,7 @@ impl Default for Settings {
             terminal_theme: TermTheme::default(),
             restore_tabs: true,
             local_bookmarks: Vec::new(),
+            sidebar_pinned: false,
         }
     }
 }
@@ -491,6 +494,18 @@ impl Config {
         let config = Self::load(&old).ok().filter(|_| old.exists())?;
         config.save(path).ok()?;
         Some(format!("Configuration reprise de {}", old.display()))
+    }
+
+    /// Met de côté un fichier de configuration illisible (renommé en
+    /// `config.toml.invalide-AAAAMMJJ-HHMMSS`), pour que les enregistrements
+    /// suivants ne l'écrasent pas. Renvoie son nouveau chemin.
+    pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".invalide-{stamp}"));
+        let aside = path.with_file_name(name);
+        fs::rename(path, &aside)?;
+        Ok(aside)
     }
 
     pub fn load(path: &Path) -> Result<Config> {
@@ -720,6 +735,24 @@ pub fn parse_ssh_config(text: &str) -> Vec<ServerProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_file_is_set_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("oxyterm-aside-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let text = "[[server]]\nid = 1\nname = \"prod\"\nhost = \"h\"\nport = \"pas un nombre\"\n";
+        fs::write(&path, text).unwrap();
+        assert!(Config::load(&path).is_err());
+        let aside = Config::set_aside(&path).unwrap();
+        assert!(!path.exists(), "le chemin est libéré");
+        assert_eq!(fs::read_to_string(&aside).unwrap(), text, "contenu gardé intact");
+        assert!(aside.file_name().unwrap().to_string_lossy().starts_with("config.toml.invalide-"));
+        // Un enregistrement ultérieur n'y touche pas.
+        Config::default().save(&path).unwrap();
+        assert_eq!(fs::read_to_string(&aside).unwrap(), text);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roundtrip_toml() {
