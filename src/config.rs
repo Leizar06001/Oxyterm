@@ -74,8 +74,10 @@ impl ConflictPolicy {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum FileProtocol {
-    /// Sous-système SFTP de SSH (recommandé).
+    /// SFTP, et SCP si le serveur n'offre pas SFTP (le défaut).
     #[default]
+    Auto,
+    /// Sous-système SFTP de SSH seulement.
     Sftp,
     /// Protocole scp et commandes du shell : serveurs sans SFTP (routeurs,
     /// OpenWrt / dropbear, systèmes embarqués).
@@ -85,18 +87,19 @@ pub enum FileProtocol {
 }
 
 impl FileProtocol {
-    pub const ALL: [FileProtocol; 3] = [FileProtocol::Sftp, FileProtocol::Scp, FileProtocol::None];
+    pub const ALL: [FileProtocol; 4] = [FileProtocol::Auto, FileProtocol::Sftp, FileProtocol::Scp, FileProtocol::None];
 
     pub fn label(self) -> &'static str {
         match self {
-            FileProtocol::Sftp => "SFTP (recommandé)",
+            FileProtocol::Auto => "Auto : SFTP, sinon SCP (recommandé)",
+            FileProtocol::Sftp => "SFTP",
             FileProtocol::Scp => "SCP (serveurs sans SFTP : routeurs, OpenWrt…)",
             FileProtocol::None => "Aucun (terminal seulement)",
         }
     }
 
-    pub fn is_sftp(&self) -> bool {
-        *self == FileProtocol::Sftp
+    pub fn is_auto(&self) -> bool {
+        *self == FileProtocol::Auto
     }
 }
 
@@ -135,8 +138,10 @@ pub struct ServerProfile {
     /// Transférer l'agent SSH local au terminal (`ssh -A`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_agent: bool,
-    /// Accès aux fichiers : SFTP, SCP ou aucun.
-    #[serde(default, skip_serializing_if = "FileProtocol::is_sftp")]
+    /// Accès aux fichiers : auto (SFTP, sinon SCP), SFTP, SCP ou aucun.
+    /// Absent des fiches écrites avant le mode auto, où il valait SFTP : elles
+    /// passent en auto, qui revient au même quand le serveur offre SFTP.
+    #[serde(default, skip_serializing_if = "FileProtocol::is_auto")]
     pub files: FileProtocol,
     /// Serveur de rebond résolu d'après `jump` (voir [`Config::resolve_jumps`]) :
     /// les connexions l'utilisent sans avoir besoin de la configuration.
@@ -163,7 +168,7 @@ impl ServerProfile {
             bookmarks: Vec::new(),
             jump: None,
             forward_agent: false,
-            files: FileProtocol::Sftp,
+            files: FileProtocol::Auto,
             jump_via: None,
             jump_alias: None,
         }
@@ -301,7 +306,10 @@ pub struct Settings {
     pub scrollback: usize,
     /// Copier la sélection d'un terminal dès qu'elle est faite.
     pub copy_on_select: bool,
-    /// Explorateur de fichiers proposé pour un nouveau serveur.
+    /// Explorateur de fichiers proposé pour un nouveau serveur. La clé
+    /// `default_files` d'avant le mode auto, toujours écrite et qui valait
+    /// presque toujours « sftp », est ignorée : on repart sur auto.
+    #[serde(rename = "new_server_files", skip_serializing_if = "FileProtocol::is_auto")]
     pub default_files: FileProtocol,
     /// Dossier des journaux (vide : `~/oxyterm-logs`).
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -397,7 +405,7 @@ impl Default for Settings {
             ui_zoom: 1.0,
             scrollback: 10_000,
             copy_on_select: false,
-            default_files: FileProtocol::Sftp,
+            default_files: FileProtocol::Auto,
             logs_dir: String::new(),
         }
     }
@@ -892,7 +900,10 @@ mod tests {
         let old: Config = toml::from_str("[settings]\nshow_hidden = true\n").unwrap();
         let s = &old.settings;
         assert_eq!((s.ui_theme, s.ui_zoom, s.scrollback, s.copy_on_select), (UiTheme::System, 1.0, 10_000, false));
-        assert_eq!(s.default_files, FileProtocol::Sftp);
+        assert_eq!(s.default_files, FileProtocol::Auto);
+        let before: Config = toml::from_str("[settings]\ndefault_files = \"sftp\"\n").unwrap();
+        assert_eq!(before.settings.default_files, FileProtocol::Auto, "ancienne clé ignorée");
+        assert!(!toml::to_string(&before).unwrap().contains("files"));
         assert!(s.logs_path().ends_with("oxyterm-logs"));
         let mut c = Config::default();
         c.settings.ui_theme = UiTheme::Light;
@@ -914,10 +925,19 @@ mod tests {
         assert_eq!(back.settings.default_files, FileProtocol::Scp);
         assert_eq!(back.settings.logs_path(), home_dir().join("journaux"));
         assert_eq!(back.servers[0].files, FileProtocol::None);
-        // SFTP (le défaut) n'est pas écrit dans la fiche d'un serveur.
+        // Auto (le défaut) n'est pas écrit dans la fiche d'un serveur ; SFTP
+        // l'est, et une fiche sans `files` (écrite avant le mode auto) passe
+        // en auto.
         let mut q = ServerProfile::new(2);
         q.host = "h".into();
+        assert_eq!(q.files, FileProtocol::Auto);
         assert!(!toml::to_string(&q).unwrap().contains("files"));
+        q.files = FileProtocol::Sftp;
+        let text = toml::to_string(&q).unwrap();
+        assert!(text.contains("files = \"sftp\""), "{text}");
+        assert_eq!(toml::from_str::<ServerProfile>(&text).unwrap().files, FileProtocol::Sftp);
+        let old: ServerProfile = toml::from_str("id = 3\nname = \"\"\nhost = \"h\"\n").unwrap();
+        assert_eq!(old.files, FileProtocol::Auto);
     }
 
     /// Configuration complète avec une disposition par défaut (enum imbriqué

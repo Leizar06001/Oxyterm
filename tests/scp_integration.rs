@@ -71,9 +71,21 @@ fn scp_mode_without_sftp() {
     let prompter = AutoPrompter::default();
     ssh::connect_session(&params(&server, "client_key", &known_hosts), &auth, &prompter).unwrap();
 
-    // En SFTP, ce serveur est refusé, avec le conseil de passer en SCP.
-    let err = ssh::connect(&params(&server, "client_key", &known_hosts), &auth, &prompter).err().expect("pas de SFTP");
+    // En SFTP seulement, ce serveur est refusé, avec le conseil de passer en
+    // auto ou en SCP.
+    let mut p = params(&server, "client_key", &known_hosts);
+    p.profile.files = FileProtocol::Sftp;
+    let err = ssh::connect(&p, &auth, &prompter).err().expect("pas de SFTP");
     assert!(format!("{err:#}").contains("SCP"), "{err:#}");
+
+    // En auto (le défaut), la connexion passe en SCP sur la même session.
+    let p = params(&server, "client_key", &known_hosts);
+    assert_eq!(p.profile.files, FileProtocol::Auto);
+    let auto = ssh::connect(&p, &auth, &prompter).expect("connexion auto");
+    assert!(auto.fs.is_scp());
+    assert!(auto.home.is_absolute());
+    assert!(auto.fs.list(&auto.home).is_ok());
+    drop(auto);
 
     let mut p = params(&server, "client_key", &known_hosts);
     p.profile.files = FileProtocol::Scp;

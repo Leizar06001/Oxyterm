@@ -25,7 +25,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$out/oxyterm" "$app/Contents/MacOS/oxyterm"
 
-# Icône : assets/icon-macos.png (dessinée par assets/make-icon.swift) aux
+# Icône : assets/icon-macos.png (dessinée par assets/make-icon.py) aux
 # tailles attendues par macOS.
 iconset_dir=$(mktemp -d)
 iconset="$iconset_dir/oxyterm.iconset"

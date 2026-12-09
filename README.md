@@ -209,7 +209,9 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
 
 - **Explorateur de fichiers par serveur** (fiche du serveur, comme le « type d'explorateur SSH » de
   MobaXterm) :
-  - **SFTP** (par défaut, recommandé) : le sous-système de fichiers de SSH, actif sur OpenSSH ;
+  - **Auto** (par défaut, recommandé) : SFTP, et SCP sur la même connexion si le serveur n'offre
+    pas SFTP ;
+  - **SFTP** : le sous-système de fichiers de SSH, actif sur OpenSSH ;
   - **SCP**, pour les serveurs sans SFTP (routeurs, OpenWrt avec dropbear, systèmes embarqués) :
     les fichiers passent par `scp`, la liste et les opérations par des commandes du shell (`stat`,
     ou `ls -la` sur busybox ; `mkdir`, `mv`, `rm`, `chmod`), lancées par `sh -c`. Pas de reprise
@@ -217,7 +219,8 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
     alors croire, à tort, un fichier modifié sur le serveur). Les clés SSH s'installent aussi ;
   - **Aucun** : terminal seulement (double-clic ouvre le terminal).
 
-  Un serveur sans SFTP refusé en mode SFTP l'indique, avec le conseil de passer en SCP.
+  Un serveur sans SFTP refusé en mode SFTP l'indique, avec le conseil de passer en Auto ou en SCP.
+  Les fiches écrites avant le mode Auto (où SFTP était le défaut, non écrit) passent en Auto.
 
 ## Compilation
 
@@ -322,7 +325,7 @@ noms de fichiers (`src/update.rs`) : les changer des deux côtés à la fois.
 | Largeur des volets | glisser la séparation ; double-clic : parts égales |
 | Déplacer une fenêtre (explorateur, terminal) | glisser sa poignée ☰ sur le bord d'une autre fenêtre (centre : échanger) |
 | Disposition par défaut | menu « ☰ Disposition » → « Enregistrer comme disposition par défaut » |
-| Serveur sans SFTP | fiche du serveur → « Explorateur de fichiers » : SCP |
+| Serveur sans SFTP | rien à faire en Auto (le défaut) ; sinon fiche du serveur → « Explorateur de fichiers » : SCP |
 | Changer d'onglet | Ctrl+Tab, Ctrl+Maj+Tab ; clic du milieu ferme un onglet |
 | Palette de commandes | Cmd/Ctrl+Maj+P, puis quelques lettres et Entrée |
 | Plus de mot de passe | clic droit sur un serveur → « Installer une clé SSH… » |
@@ -375,7 +378,7 @@ ui_theme = "system"            # system | dark | light
 ui_zoom = 1.0                  # taille de l'interface (0.7 à 2.0)
 scrollback = 10000             # lignes d'historique des terminaux
 copy_on_select = false         # copier la sélection d'un terminal dès qu'elle est faite
-default_files = "sftp"         # explorateur proposé pour un nouveau serveur : sftp | scp | none
+# new_server_files = "scp"     # explorateur d'un nouveau serveur : auto (défaut, non écrit) | sftp | scp | none
 # logs_dir = "~/oxyterm-logs"  # journaux des terminaux et des ports série
 # default_layout = …           # disposition par défaut (enregistrée par le menu ☰ Disposition)
 # known_hosts = "/chemin/vers/known_hosts"   # défaut : ~/.ssh/known_hosts
@@ -388,7 +391,7 @@ host = "203.0.113.10"
 port = 22
 username = "deploy"
 auth = "auto"                  # auto | agent | key | password
-files = "scp"                  # explorateur : sftp (défaut, non écrit) | scp | none
+files = "scp"                  # explorateur : auto (défaut, non écrit) | sftp | scp | none
 key_path = "/home/moi/.ssh/id_ed25519"
 remote_dir = "/var/www"        # facultatif (défaut : dossier personnel)
 local_dir = "~/projets"        # facultatif
@@ -479,7 +482,8 @@ connexions : contenu identique octet par octet, progression exacte, une seule qu
 jetable puis s'y connecte avec elle seule ; une deuxième installation n'ajoute rien. Le fichier
 `authorized_keys` visé est celui du dossier du test, jamais `~/.ssh`.
 
-`tests/scp_integration.rs` utilise un `sshd` **sans SFTP** : liste, création, renommage (sans
+`tests/scp_integration.rs` utilise un `sshd` **sans SFTP** : refus en mode SFTP, passage en SCP
+en mode Auto, liste, création, renommage (sans
 écraser), droits, suppression, envoi et téléchargement d'une arborescence aux noms piégeux
 (espaces, apostrophe, tiret initial) sur plusieurs connexions, remplacement, annulation sans
 fichier incomplet, et installation d'une clé SSH par le shell.
@@ -502,7 +506,7 @@ l'horodatage, et que chaque symbole affiché existe dans les polices d'egui.
 ## Architecture
 
 ```
-assets/            icône (dessinée par make-icon.swift : PNG, .ico Windows) ; build.rs l'intègre
+assets/            icône (dessinée par make-icon.py : PNG, .ico Windows) ; build.rs l'intègre
                    à l'exécutable Windows, macos/build-app.sh à Oxyterm.app
 src/
 ├── config.rs      profils, réglages, import ~/.ssh/config

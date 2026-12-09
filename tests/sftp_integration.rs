@@ -124,6 +124,7 @@ fn end_to_end_against_local_sshd() {
     assert_eq!(*prompter.asked.lock().unwrap(), vec!["hostkey:ssh-ed25519".to_string()]);
     assert!(fs::read_to_string(&known_hosts).unwrap().contains(&format!("[127.0.0.1]:{}", server.port)));
     assert!(conn.home.is_absolute());
+    assert!(!conn.fs.is_scp(), "en auto, SFTP quand le serveur l'offre");
     drop(conn);
 
     // Seconde connexion : la clé est connue, aucune question.

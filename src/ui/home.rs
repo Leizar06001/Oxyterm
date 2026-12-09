@@ -14,7 +14,7 @@ use super::OxyApp;
 /// Ce qui peut s'ouvrir depuis l'accueil, le menu ➕ ou les listes de gauche.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Launch {
-    /// Fichiers d'un serveur (SFTP).
+    /// Fichiers d'un serveur (SFTP ou SCP).
     Files(u64),
     /// Fichiers d'un serveur avec son terminal à côté.
     FilesTerminal(u64),
@@ -103,7 +103,7 @@ pub fn serial_choices(ui: &mut Ui, profiles: &[SerialProfile], ports: &[PortInfo
 /// Contenu du menu « ➕ Nouvelle session ».
 pub fn new_session_menu(ui: &mut Ui, config: &Config, ports: &[PortInfo], out: &mut Option<Launch>) {
     let servers = &config.servers;
-    ui.menu_button("📁 Fichiers (SFTP)", |ui| server_choices(ui, servers, Launch::Files, out));
+    ui.menu_button("📁 Fichiers", |ui| server_choices(ui, servers, Launch::Files, out));
     ui.menu_button("⊞ Fichiers + terminal", |ui| server_choices(ui, servers, Launch::FilesTerminal, out));
     ui.menu_button("🖥 Terminal SSH", |ui| server_choices(ui, servers, Launch::Terminal, out));
     if crate::shell::LOCAL_AVAILABLE && ui.button("💻 Terminal local").clicked() {
@@ -307,7 +307,7 @@ impl OxyApp {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
             let servers = &self.config.servers;
-            let resp = card(ui, "📁", "Fichiers (SFTP)", "Parcourir, transférer");
+            let resp = card(ui, "📁", "Fichiers", "Parcourir, transférer");
             egui::Popup::menu(&resp).show(|ui| server_choices(ui, servers, Launch::Files, launch));
             let resp = card(ui, "⊞", "Fichiers + terminal", "Les deux côte à côte");
             egui::Popup::menu(&resp).show(|ui| server_choices(ui, servers, Launch::FilesTerminal, launch));

@@ -83,28 +83,54 @@ pub struct Connection {
     pub home: PathBuf,
 }
 
-/// Connexion SSH avec accès aux fichiers (navigation et transferts) : SFTP,
-/// ou SCP si le serveur est réglé ainsi.
+/// Connexion SSH avec accès aux fichiers (navigation et transferts) : SFTP
+/// ou SCP selon la fiche du serveur ; en mode auto (le défaut), SFTP, et SCP
+/// sur la même session si le serveur n'offre pas SFTP.
 pub fn connect(params: &ConnectParams, cache: &AuthCache, prompter: &dyn Prompter) -> Result<Connection> {
     use crate::config::FileProtocol;
-    use crate::remote::{RemoteFs, Scp};
     let sess = connect_session(params, cache, prompter)?;
-    if params.profile.files == FileProtocol::Scp {
-        prompter.status("Vérification de scp…");
-        let scp = Scp { sess: sess.clone() };
-        let home = scp.home().map_err(|e| anyhow!("{e}"))?;
-        return Ok(Connection { session: sess, fs: RemoteFs::Scp(scp), home });
+    match params.profile.files {
+        FileProtocol::Scp => open_scp(sess, prompter).map_err(|e| {
+            anyhow!(
+                "Accès aux fichiers par SCP impossible ({e}). Si le serveur offre SFTP, choisissez « Auto » ou \
+                 SFTP dans la fiche du serveur (« Explorateur de fichiers »)."
+            )
+        }),
+        FileProtocol::Auto => match open_sftp(&sess, prompter) {
+            Ok(conn) => Ok(conn),
+            Err(sftp_err) => {
+                prompter.status("SFTP indisponible : passage en SCP…");
+                open_scp(sess, prompter).map_err(|scp_err| {
+                    anyhow!(
+                        "Ce serveur n'offre ni SFTP ({sftp_err}) ni SCP ({scp_err}). Pour le terminal seulement, \
+                         choisissez « Aucun » dans la fiche du serveur (« Explorateur de fichiers »)."
+                    )
+                })
+            }
+        },
+        FileProtocol::Sftp | FileProtocol::None => open_sftp(&sess, prompter).map_err(|e| {
+            anyhow!(
+                "Impossible d'ouvrir le sous-système SFTP ({e}). Le serveur l'a-t-il activé (Subsystem sftp) ? \
+                 Sinon, choisissez « Auto » ou SCP dans la fiche du serveur (« Explorateur de fichiers »)."
+            )
+        }),
     }
+}
+
+/// Fichiers par le sous-système SFTP ; l'erreur est la cause, sans conseil.
+fn open_sftp(sess: &Session, prompter: &dyn Prompter) -> std::result::Result<Connection, String> {
     prompter.status("Ouverture du canal SFTP…");
-    let sftp = sess.sftp().map_err(|e| {
-        anyhow!(
-            "Impossible d'ouvrir le sous-système SFTP ({}). Le serveur l'a-t-il activé (Subsystem sftp) ? \
-             Sinon, choisissez SCP dans la fiche du serveur (« Explorateur de fichiers »).",
-            describe(&e)
-        )
-    })?;
+    let sftp = sess.sftp().map_err(|e| describe(&e))?;
     let home = sftp.realpath(Path::new(".")).unwrap_or_else(|_| PathBuf::from("/"));
-    Ok(Connection { session: sess, fs: RemoteFs::Sftp(sftp), home })
+    Ok(Connection { session: sess.clone(), fs: crate::remote::RemoteFs::Sftp(sftp), home })
+}
+
+/// Fichiers par scp et les commandes du shell (serveurs sans SFTP).
+fn open_scp(sess: Session, prompter: &dyn Prompter) -> std::result::Result<Connection, crate::remote::RemoteError> {
+    prompter.status("Vérification de scp…");
+    let scp = crate::remote::Scp { sess: sess.clone() };
+    let home = scp.home()?;
+    Ok(Connection { session: sess, fs: crate::remote::RemoteFs::Scp(scp), home })
 }
 
 /// Connexion SSH authentifiée, sans SFTP (tunnels, terminal…).

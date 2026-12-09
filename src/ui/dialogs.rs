@@ -956,9 +956,10 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
             })
             .response
             .on_hover_text(
-                "SFTP fait tout et convient presque toujours. SCP sert aux serveurs sans SFTP (routeurs, OpenWrt \
-                 avec dropbear, systèmes embarqués) : fichiers par scp, le reste par des commandes du shell ; \
-                 pas de reprise des téléchargements. « Aucun » : double-clic ouvre le terminal.",
+                "Auto essaie SFTP, puis SCP si le serveur n'offre pas SFTP : il convient presque toujours. \
+                 SFTP fait tout. SCP sert aux serveurs sans SFTP (routeurs, OpenWrt avec dropbear, systèmes \
+                 embarqués) : fichiers par scp, le reste par des commandes du shell ; pas de reprise des \
+                 téléchargements. « Aucun » : double-clic ouvre le terminal.",
             );
         ui.end_row();
 

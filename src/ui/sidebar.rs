@@ -71,7 +71,7 @@ impl OxyApp {
                     let label = |icon: &str, text: &str| if narrow { format!("{icon}{count}") } else { format!("{icon} {text}") };
                     let tunnels = if narrow { format!("🔀{count}") } else { format!("🔀 Tunnels{count}") };
                     for (tab, label, tip) in [
-                        (SideTab::Ssh, label("🖧", "SSH").replace(&count, ""), "Serveurs SSH : fichiers (SFTP) et terminal"),
+                        (SideTab::Ssh, label("🖧", "SSH").replace(&count, ""), "Serveurs SSH : fichiers (SFTP ou SCP) et terminal"),
                         (SideTab::Serial, label("🔌", "Série").replace(&count, ""), "Ports série : configurations enregistrées et ports détectés"),
                         (SideTab::Tunnels, tunnels, "Tunnels SSH : redirections de ports et proxy SOCKS"),
                     ] {
@@ -169,7 +169,9 @@ impl OxyApp {
                     let resp = ui
                         .selectable_label(selected == Some(s.id), format!("🖧 {}", s.display_name()))
                         .on_hover_text(match s.files {
-                            crate::config::FileProtocol::Sftp => format!("{}\nDouble-clic : fichiers · clic droit : terminal, tunnel…", s.target()),
+                            crate::config::FileProtocol::Auto | crate::config::FileProtocol::Sftp => {
+                                format!("{}\nDouble-clic : fichiers · clic droit : terminal, tunnel…", s.target())
+                            }
                             crate::config::FileProtocol::Scp => format!("{}\nFichiers par SCP · double-clic : fichiers · clic droit : terminal…", s.target()),
                             crate::config::FileProtocol::None => format!("{}\nTerminal seulement · double-clic : terminal", s.target()),
                         });
@@ -180,7 +182,7 @@ impl OxyApp {
                         *action = Some(ServerAction::Connect(s.id));
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("📁 Fichiers (SFTP)").clicked() {
+                        if ui.button("📁 Fichiers").clicked() {
                             *action = Some(ServerAction::Connect(s.id));
                             ui.close();
                         }
@@ -266,7 +268,7 @@ impl OxyApp {
         ui.separator();
         let sel = self.selected_server.filter(|id| self.config.server(*id).is_some());
         ui.horizontal(|ui| {
-            if ui.add_enabled(sel.is_some(), egui::Button::new("📁 Fichiers")).on_hover_text("Ouvrir les fichiers (SFTP)").clicked()
+            if ui.add_enabled(sel.is_some(), egui::Button::new("📁 Fichiers")).on_hover_text("Ouvrir les fichiers (SFTP ou SCP)").clicked()
                 && let Some(id) = sel
             {
                 action = Some(ServerAction::Connect(id));

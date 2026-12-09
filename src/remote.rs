@@ -345,7 +345,7 @@ impl Scp {
     pub fn home(&self) -> Result<PathBuf, RemoteError> {
         let out = self.run("command -v scp >/dev/null 2>&1 || { echo 'scp absent' >&2; exit 9; }; pwd").map_err(|e| {
             if e.msg.contains("scp absent") {
-                RemoteError::op("la commande scp est absente du serveur : choisissez SFTP dans la fiche du serveur")
+                RemoteError::op("la commande scp est absente du serveur")
             } else {
                 e
             }
