@@ -715,8 +715,19 @@ mod tests {
             frame(&ctx, &mut tab, vec![]);
         }
         assert_eq!(tab.state, TermState::Ended(None));
+        // Lignes d'invite (« $ », espace final non gardé par le terminal).
+        let prompts = |tab: &TermTab| tab.term.all_text().lines().filter(|l| l.starts_with('$')).count();
+        let before = prompts(&tab);
         frame(&ctx, &mut tab, vec![enter()]);
         assert!(tab.is_running());
+        // Nouvelle invite avant de taper : un shell qui démarre peut vider ce
+        // qui a été tapé avant lui (dash, le /bin/sh d'Ubuntu).
+        let t0 = Instant::now();
+        while prompts(&tab) <= before {
+            assert!(t0.elapsed() < Duration::from_secs(10), "nouvelle invite attendue :\n{}", tab.term.all_text());
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&ctx, &mut tab, vec![]);
+        }
         frame(&ctx, &mut tab, vec![Event::Text("echo re$((1+1))".into()), enter()]);
         wait_for(&ctx, &mut tab, "\nre2");
     }

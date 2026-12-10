@@ -6,7 +6,9 @@ set -o pipefail
 if cargo test "$@" 2>&1 | tee test.log; then
     exit 0
 fi
-grep -E "^test .* FAILED$|panicked at|^---- .* stdout ----$|^\s+(left|right):|assertion" test.log \
-    | head -30 \
+# Ligne « panicked at » et les deux suivantes (le message de l'assertion).
+grep -E -A2 "panicked at" test.log | grep -v "^--$" > failures.log || true
+grep -E "^test .* FAILED$" test.log >> failures.log || true
+head -40 failures.log \
     | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
 exit 1

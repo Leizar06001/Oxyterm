@@ -740,8 +740,13 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 });
                 ui.add_space(10.0);
                 let mut r = DialogResult::Keep;
+                // Entrée confirme, Échap annule (fermeture de la fenêtre).
+                let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("🗑 Supprimer").color(ui.visuals().error_fg_color)).clicked() {
+                    let confirm = ui
+                        .button(RichText::new("🗑 Supprimer (Entrée)").color(ui.visuals().error_fg_color))
+                        .on_hover_text("Entrée : supprimer · Échap : annuler");
+                    if confirm.clicked() || enter {
                         r = DialogResult::Delete {
                             tab: *tab,
                             side: *side,
@@ -1307,4 +1312,48 @@ pub fn prompt_modal(
     });
     ctx.data_mut(|d| d.insert_temp(remember_id, remember));
     modal.inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, Modifiers, Pos2, RawInput, Rect, vec2};
+
+    fn key(key: Key) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    /// Une image du dialogue avec ces événements ; renvoie sa réponse.
+    fn frame(ctx: &egui::Context, dialog: &mut Dialog, events: Vec<Event>) -> DialogResult {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), events, ..Default::default() };
+        let mut out = DialogResult::Keep;
+        let _ = ctx.run_ui(input, |ui| out = show_dialog(ui.ctx(), dialog));
+        out
+    }
+
+    /// Suppression de fichiers : Entrée confirme, Échap annule, rien sinon.
+    #[test]
+    fn delete_confirms_with_enter() {
+        let entry = FileEntry {
+            name: "a.txt".into(),
+            path: PathBuf::from("/tmp/a.txt"),
+            is_dir: false,
+            is_link: false,
+            size: 1,
+            mtime: None,
+            mode: None,
+        };
+        let new = || Dialog::Delete { tab: 1, side: Side::Left, entries: vec![entry.clone()], place: "sur cet ordinateur".into() };
+        let ctx = egui::Context::default();
+        let mut d = new();
+        assert!(matches!(frame(&ctx, &mut d, vec![]), DialogResult::Keep));
+        match frame(&ctx, &mut d, vec![key(Key::Enter)]) {
+            DialogResult::Delete { tab: 1, paths, .. } => assert_eq!(paths, [PathBuf::from("/tmp/a.txt")]),
+            _ => panic!("Entrée doit confirmer la suppression"),
+        }
+        let ctx = egui::Context::default();
+        let mut d = new();
+        frame(&ctx, &mut d, vec![]);
+        assert!(matches!(frame(&ctx, &mut d, vec![key(Key::Escape)]), DialogResult::Close), "Échap annule");
+    }
 }
