@@ -2,10 +2,27 @@
 # macOS (tests unitaires). Les exécutables produits sont joints à l'exécution (« Artifacts »).
 name: CI
 
+# Systèmes compilés : tous par défaut. Lancement manuel (Actions → CI →
+# Run workflow) : une case par système. Push d'une branche : « [sans macos] »,
+# « [sans windows] » ou « [sans linux] » dans le message du commit saute ce
+# système. Une étiquette de version (vX.Y.Z) compile toujours les trois.
 on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      linux:
+        description: "Linux"
+        type: boolean
+        default: true
+      windows:
+        description: "Windows"
+        type: boolean
+        default: true
+      macos:
+        description: "macOS"
+        type: boolean
+        default: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -39,7 +56,10 @@ jobs:
   linux:
     name: Linux — clippy, tests, compilation
     needs: filter
-    if: needs.filter.outputs.skip != 'true'
+    if: >-
+      needs.filter.outputs.skip != 'true'
+      && (github.event_name != 'workflow_dispatch' || inputs.linux)
+      && !(github.ref_type == 'branch' && contains(github.event.head_commit.message, '[sans linux]'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -100,7 +120,10 @@ jobs:
   windows:
     name: Windows — compilation
     needs: filter
-    if: needs.filter.outputs.skip != 'true'
+    if: >-
+      needs.filter.outputs.skip != 'true'
+      && (github.event_name != 'workflow_dispatch' || inputs.windows)
+      && !(github.ref_type == 'branch' && contains(github.event.head_commit.message, '[sans windows]'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -130,7 +153,10 @@ jobs:
   macos:
     name: macOS — application
     needs: filter
-    if: needs.filter.outputs.skip != 'true'
+    if: >-
+      needs.filter.outputs.skip != 'true'
+      && (github.event_name != 'workflow_dispatch' || inputs.macos)
+      && !(github.ref_type == 'branch' && contains(github.event.head_commit.message, '[sans macos]'))
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

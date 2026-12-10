@@ -275,6 +275,15 @@ depuis la page de l'exécution, rubrique « Artifacts ». La version Linux utili
 du système et demande une distribution récente (glibc, OpenSSL 3, libssh2) ; la version macOS
 est une image disque contenant `Oxyterm.app`, qui n'a besoin de rien d'autre.
 
+Choisir les systèmes compilés (les machines macOS de GitHub sont rares) :
+
+- lancement manuel : Actions → CI → « Run workflow », une case par système ;
+- push d'une branche : `[sans macos]`, `[sans windows]` ou `[sans linux]` dans le message du
+  commit saute ce système ; `[skip ci]` ne lance rien ;
+- un commit poussé sur `main` et étiqueté n'est compilé qu'une fois (par l'exécution de
+  l'étiquette) ; une étiquette de version compile toujours les trois systèmes, et la publication
+  attend les trois.
+
 ### Publier une version
 
 Une seule fois : le secret GitHub `MINISIGN_SECRET_KEY` (Settings → Secrets and variables →
