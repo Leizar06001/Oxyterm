@@ -596,7 +596,9 @@ fn authenticate(sess: &Session, user: &str, prof: &ServerProfile, cache: &AuthCa
 
 /// Essaie chaque identité de l'agent SSH (et pas seulement la première).
 fn try_agent(sess: &Session, user: &str, st: &mut AuthState, notes: &mut Vec<String>) -> Result<bool> {
-    if std::env::var_os("SSH_AUTH_SOCK").is_none() {
+    // Windows : libssh2 essaie Pageant puis le service ssh-agent d'OpenSSH
+    // (tube \\.\pipe\openssh-ssh-agent), sans variable d'environnement.
+    if cfg!(unix) && std::env::var_os("SSH_AUTH_SOCK").is_none() {
         notes.push("Agent SSH : aucun agent (SSH_AUTH_SOCK non défini).".into());
         return Ok(false);
     }
@@ -608,7 +610,12 @@ fn try_agent(sess: &Session, user: &str, st: &mut AuthState, notes: &mut Vec<Str
         }
     };
     if let Err(e) = agent.connect().and_then(|_| agent.list_identities()) {
-        notes.push(format!("Agent SSH : {}", describe(&e)));
+        let hint = if cfg!(windows) {
+            " (ni Pageant ni le service « OpenSSH Authentication Agent » de Windows ne répond)"
+        } else {
+            ""
+        };
+        notes.push(format!("Agent SSH : {}{hint}", describe(&e)));
         return Ok(false);
     }
     let identities = agent.identities().unwrap_or_default();

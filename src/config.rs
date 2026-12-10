@@ -248,14 +248,17 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Remplace un `~` initial par le dossier personnel.
+/// Remplace un `~` initial par le dossier personnel. Le reste du chemin
+/// prend les séparateurs du système (sous Windows, `~/.ssh/id_rsa` et
+/// `~\.ssh\id_rsa` donnent `C:\Users\…\.ssh\id_rsa`).
 pub fn expand_tilde(p: &str) -> PathBuf {
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
     if p == "~" {
-        home_dir()
-    } else if let Some(rest) = p.strip_prefix("~/") {
-        home_dir().join(rest)
-    } else {
-        PathBuf::from(p)
+        return home_dir();
+    }
+    match p.strip_prefix('~').filter(|rest| rest.starts_with(seps)) {
+        Some(rest) => rest.split(seps).filter(|c| !c.is_empty()).fold(home_dir(), |path, c| path.join(c)),
+        None => PathBuf::from(p),
     }
 }
 
@@ -1077,6 +1080,18 @@ mod tests {
         assert_eq!(s("cd /tmp\r\nls", false).bytes(b"\r"), b"cd /tmp\rls");
         let back: Config = toml::from_str("[[snippet]]\nname = \"a\"\ncommand = \"b\"\n").unwrap();
         assert!(back.snippets[0].run, "exécution par défaut");
+    }
+
+    #[test]
+    fn tilde_expansion() {
+        let home = home_dir();
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/.ssh/id_ed25519"), home.join(".ssh").join("id_ed25519"));
+        assert_eq!(expand_tilde("/etc/ssh/key"), PathBuf::from("/etc/ssh/key"));
+        assert_eq!(expand_tilde("~autre/x"), PathBuf::from("~autre/x"), "~utilisateur : laissé tel quel");
+        if cfg!(windows) {
+            assert_eq!(expand_tilde("~\\.ssh\\id_rsa"), home.join(".ssh").join("id_rsa"));
+        }
     }
 
     #[test]
