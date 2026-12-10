@@ -2503,7 +2503,7 @@ fn tab_badge(
     let base = if hovered { v.widgets.hovered.weak_bg_fill } else { v.widgets.inactive.weak_bg_fill };
     let (fill, text) = match kind {
         Some(k) if selected => (k, Color32::WHITE),
-        Some(k) => (mix(base, k, if hovered { 0.28 } else { 0.14 }), v.text_color()),
+        Some(k) => (mix(base, k, if hovered { 0.35 } else { 0.21 }), v.text_color()),
         None if selected => (v.selection.bg_fill, v.selection.stroke.color),
         None => (base, v.text_color()),
     };
