@@ -64,6 +64,8 @@ enum SideTab {
 }
 
 enum ServerAction {
+    /// Double-clic : fichiers, terminal ou les deux, selon les préférences.
+    Open(u64),
     /// Fichiers du serveur dans un nouvel onglet.
     Connect(u64),
     /// Fichiers et terminal du serveur.
@@ -84,6 +86,14 @@ enum ServerAction {
     /// Créer ou choisir une clé SSH et l'installer sur ce serveur.
     InstallKey(u64),
 }
+
+/// Couleur de chaque type d'onglet : fond plein pour l'onglet affiché, teinte
+/// pâle sinon (le type se repère d'un coup d'œil).
+const TAB_FILES: Color32 = Color32::from_rgb(37, 99, 235);
+const TAB_SSH: Color32 = Color32::from_rgb(124, 58, 237);
+const TAB_LOCAL: Color32 = Color32::from_rgb(13, 148, 136);
+const TAB_SERIAL: Color32 = Color32::from_rgb(219, 39, 119);
+const TAB_TUNNELS: Color32 = Color32::from_rgb(234, 88, 12);
 
 /// Onglet en mode texte : port série ou shell.
 enum Console {
@@ -110,6 +120,15 @@ impl Console {
         match self {
             Console::Serial(t) => t.status_color(),
             Console::Shell(t) => t.current().status_color(),
+        }
+    }
+
+    /// Couleur du type d'onglet (terminal SSH, local, port série).
+    fn kind_color(&self) -> Color32 {
+        match self {
+            Console::Serial(_) => TAB_SERIAL,
+            Console::Shell(t) if matches!(t.current().target, TermTarget::Ssh(_)) => TAB_SSH,
+            Console::Shell(_) => TAB_LOCAL,
         }
     }
 
@@ -949,6 +968,11 @@ impl OxyApp {
 
     fn handle_server_action(&mut self, action: ServerAction) {
         match action {
+            ServerAction::Open(id) => self.launch(match self.config.settings.server_double_click {
+                crate::config::ServerOpen::Files => Launch::Files(id),
+                crate::config::ServerOpen::Terminal => Launch::Terminal(id),
+                crate::config::ServerOpen::FilesTerminal => Launch::FilesTerminal(id),
+            }),
             ServerAction::Connect(id) => self.launch(Launch::Files(id)),
             ServerAction::FilesTerminal(id) => self.launch(Launch::FilesTerminal(id)),
             ServerAction::ShowIn(id, side) => {
@@ -1319,7 +1343,8 @@ impl OxyApp {
         egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let home = self.active.is_none() && !self.tunnels_page && self.active_console.is_none();
-                let (resp, _) = tab_badge(ui, Id::new("home-badge"), home, None, "🏠 Accueil", "Nouvelle session de tout type, sessions récentes", None);
+                let (resp, _) =
+                    tab_badge(ui, Id::new("home-badge"), home, None, None, "🏠 Accueil", "Nouvelle session de tout type, sessions récentes", None);
                 if resp.clicked() {
                     self.show_home();
                 }
@@ -1342,7 +1367,8 @@ impl OxyApp {
                         label.push_str(" ❗");
                     }
                     let tip = "Tunnels SSH : redirections de ports et proxy SOCKS";
-                    let (resp, _) = tab_badge(ui, Id::new("tunnels-badge"), self.tunnels_page, None, &label, tip, None);
+                    let (resp, _) =
+                        tab_badge(ui, Id::new("tunnels-badge"), self.tunnels_page, Some(TAB_TUNNELS), None, &label, tip, None);
                     if resp.clicked() {
                         self.show_tunnels();
                     }
@@ -1353,7 +1379,7 @@ impl OxyApp {
                         ConnState::Connecting => Color32::from_rgb(230, 170, 40),
                         ConnState::Disconnected(_) => Color32::from_rgb(200, 70, 70),
                     };
-                    let mut title = t.title();
+                    let mut title = format!("📁 {}", t.title());
                     let n = t.transfers.active_count();
                     if n > 0 {
                         title.push_str(&format!(" 🔄{n}"));
@@ -1363,7 +1389,7 @@ impl OxyApp {
                     }
                     let id = Id::new(("tab-badge", t.id));
                     let (resp, close) =
-                        tab_badge(ui, id, self.active == Some(i), Some(color), &title, &t.tooltip(), Some("Fermer l'onglet (ou clic du milieu)"));
+                        tab_badge(ui, id, self.active == Some(i), Some(TAB_FILES), Some(color), &title, &t.tooltip(), Some("Fermer l'onglet (ou clic du milieu)"));
                     if close || resp.middle_clicked() {
                         cmd = Some(TabCmd::Close(i));
                     } else if resp.clicked() {
@@ -1390,7 +1416,7 @@ impl OxyApp {
                     };
                     let id = Id::new(("console-badge", i));
                     let (resp, close) =
-                        tab_badge(ui, id, self.active_console == Some(i), Some(c.status_color()), &c.title(), &c.tooltip(), Some(tip));
+                        tab_badge(ui, id, self.active_console == Some(i), Some(c.kind_color()), Some(c.status_color()), &c.title(), &c.tooltip(), Some(tip));
                     if close || resp.middle_clicked() {
                         cmd = Some(TabCmd::CloseConsole(i));
                     } else if resp.clicked() {
@@ -2457,10 +2483,14 @@ fn switch_menu_on_hover(ui: &Ui, buttons: &[egui::Response]) {
 /// Onglet en forme de badge : pastille d'état, titre et croix de fermeture
 /// ensemble. Renvoie la réponse du titre (clic, clic du milieu, menu) et si
 /// la croix a été cliquée.
+/// Onglet de la barre : `kind` est la couleur de son type (fond plein s'il est
+/// affiché, teinte pâle sinon), `color` celle de la pastille d'état.
+#[allow(clippy::too_many_arguments)]
 fn tab_badge(
     ui: &mut Ui,
     id: Id,
     selected: bool,
+    kind: Option<Color32>,
     color: Option<Color32>,
     title: &str,
     tip: &str,
@@ -2470,14 +2500,13 @@ fn tab_badge(
     let prev: Option<egui::Rect> = ui.ctx().data(|d| d.get_temp(id));
     let hovered = prev.is_some_and(|r| ui.rect_contains_pointer(r));
     let v = ui.visuals();
-    let fill = if selected {
-        v.selection.bg_fill
-    } else if hovered {
-        v.widgets.hovered.weak_bg_fill
-    } else {
-        v.widgets.inactive.weak_bg_fill
+    let base = if hovered { v.widgets.hovered.weak_bg_fill } else { v.widgets.inactive.weak_bg_fill };
+    let (fill, text) = match kind {
+        Some(k) if selected => (k, Color32::WHITE),
+        Some(k) => (mix(base, k, if hovered { 0.45 } else { 0.28 }), v.text_color()),
+        None if selected => (v.selection.bg_fill, v.selection.stroke.color),
+        None => (base, v.text_color()),
     };
-    let text = if selected { v.selection.stroke.color } else { v.text_color() };
     let mut close = false;
     let mut title_resp = None;
     let frame = egui::Frame::new()
@@ -2505,6 +2534,12 @@ fn tab_badge(
     ui.ctx().data_mut(|d| d.insert_temp(id, frame.response.rect));
     let resp = title_resp.expect("titre de l'onglet").on_hover_text(tip);
     (resp, close)
+}
+
+/// Mélange de deux couleurs (`t` = part de `b`).
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
 /// Pastille de couleur (dessinée : le glyphe « ● » ne s'affiche pas avec les polices par défaut).

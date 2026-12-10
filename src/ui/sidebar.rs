@@ -165,21 +165,42 @@ impl OxyApp {
                 }
                 let selected = self.selected_server;
                 let has_tab = self.active.is_some();
+                let double_click = self.config.settings.server_double_click;
                 let row = |ui: &mut Ui, s: &ServerProfile, action: &mut Option<ServerAction>, sel: &mut Option<u64>| {
+                    let files = s.files != crate::config::FileProtocol::None;
+                    // Survol de la ligne entière : deux boutons tout à droite
+                    // (terminal, fichiers).
+                    let line = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), ui.spacing().interact_size.y));
+                    let hovered = ui.rect_contains_pointer(line);
+                    let opens = if files { double_click.label() } else { "terminal (pas d'explorateur)" };
+                    let protocol = match s.files {
+                        crate::config::FileProtocol::Scp => "Fichiers par SCP · ",
+                        crate::config::FileProtocol::None => "Terminal seulement · ",
+                        _ => "",
+                    };
                     let resp = ui
-                        .selectable_label(selected == Some(s.id), format!("🖧 {}", s.display_name()))
-                        .on_hover_text(match s.files {
-                            crate::config::FileProtocol::Auto | crate::config::FileProtocol::Sftp => {
-                                format!("{}\nDouble-clic : fichiers · clic droit : terminal, tunnel…", s.target())
+                        .horizontal(|ui| {
+                            let resp = ui.selectable_label(selected == Some(s.id), format!("🖧 {}", s.display_name())).on_hover_text(
+                                format!("{}\n{protocol}Double-clic : {} · clic droit : autres actions", s.target(), opens.to_lowercase()),
+                            );
+                            if hovered {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if files && ui.small_button("📁").on_hover_text("Ouvrir les fichiers").clicked() {
+                                        *action = Some(ServerAction::Connect(s.id));
+                                    }
+                                    if ui.small_button("🖥").on_hover_text("Ouvrir un terminal SSH").clicked() {
+                                        *action = Some(ServerAction::Terminal(s.id));
+                                    }
+                                });
                             }
-                            crate::config::FileProtocol::Scp => format!("{}\nFichiers par SCP · double-clic : fichiers · clic droit : terminal…", s.target()),
-                            crate::config::FileProtocol::None => format!("{}\nTerminal seulement · double-clic : terminal", s.target()),
-                        });
+                            resp
+                        })
+                        .inner;
                     if resp.clicked() {
                         *sel = Some(s.id);
                     }
                     if resp.double_clicked() {
-                        *action = Some(ServerAction::Connect(s.id));
+                        *action = Some(ServerAction::Open(s.id));
                     }
                     resp.context_menu(|ui| {
                         if ui.button("📁 Fichiers").clicked() {

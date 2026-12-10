@@ -317,6 +317,36 @@ pub struct Settings {
     /// Dossier des journaux (vide : `~/oxyterm-logs`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub logs_dir: String,
+    /// Double-clic sur un serveur de la liste de gauche (écrit seulement
+    /// s'il n'ouvre pas les fichiers).
+    #[serde(skip_serializing_if = "ServerOpen::is_default")]
+    pub server_double_click: ServerOpen,
+}
+
+/// Ce qu'ouvre un double-clic sur un serveur de la liste.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerOpen {
+    #[default]
+    Files,
+    Terminal,
+    FilesTerminal,
+}
+
+impl ServerOpen {
+    fn is_default(&self) -> bool {
+        *self == ServerOpen::default()
+    }
+
+    pub const ALL: [ServerOpen; 3] = [ServerOpen::Files, ServerOpen::Terminal, ServerOpen::FilesTerminal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ServerOpen::Files => "Fichiers",
+            ServerOpen::Terminal => "Terminal SSH",
+            ServerOpen::FilesTerminal => "Fichiers + terminal",
+        }
+    }
 }
 
 /// Thème de l'interface.
@@ -410,6 +440,7 @@ impl Default for Settings {
             copy_on_select: false,
             default_files: FileProtocol::Auto,
             logs_dir: String::new(),
+            server_double_click: ServerOpen::Files,
         }
     }
 }
@@ -928,6 +959,11 @@ mod tests {
         assert_eq!(back.settings.default_files, FileProtocol::Scp);
         assert_eq!(back.settings.logs_path(), home_dir().join("journaux"));
         assert_eq!(back.servers[0].files, FileProtocol::None);
+        assert_eq!(back.settings.server_double_click, ServerOpen::Files);
+        let mut t = Config::default();
+        t.settings.server_double_click = ServerOpen::Terminal;
+        let back: Config = toml::from_str(&toml::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back.settings.server_double_click, ServerOpen::Terminal);
         // Auto (le défaut) n'est pas écrit dans la fiche d'un serveur ; SFTP
         // l'est, et une fiche sans `files` (écrite avant le mode auto) passe
         // en auto.

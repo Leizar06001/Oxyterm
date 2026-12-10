@@ -325,7 +325,9 @@ impl TermTab {
     }
 
     pub fn title(&self) -> String {
-        let mut t = format!("🖥 {}", self.name());
+        // 💻 : cet ordinateur (comme dans les volets de fichiers) ; 🖥 : un serveur.
+        let icon = if matches!(self.target, TermTarget::Ssh(_)) { "🖥" } else { "💻" };
+        let mut t = format!("{icon} {}", self.name());
         if !self.prompts.is_empty() {
             t.push_str(" ❗");
         }
