@@ -181,6 +181,12 @@ pub struct OxyApp {
     side_tab: SideTab,
     /// Liste de gauche dépliée (sinon : bandeau d'icônes).
     sidebar_open: bool,
+    /// Liste repliée affichée par-dessus le contenu (survol de son bandeau).
+    sidebar_peek: bool,
+    /// Début du survol du bandeau, fin du survol de la liste affichée (temps
+    /// d'egui, en secondes).
+    peek_hover: Option<f64>,
+    peek_away: Option<f64>,
     /// Palette de commandes ouverte (Cmd/Ctrl+Maj+P).
     palette: Option<palette::Palette>,
     /// Taille et thème de l'interface vus à l'image précédente : un changement
@@ -262,6 +268,9 @@ impl OxyApp {
             dialog: None,
             side_tab: SideTab::Ssh,
             sidebar_open: true,
+            sidebar_peek: false,
+            peek_hover: None,
+            peek_away: None,
             palette: None,
             seen_zoom: 1.0,
             seen_theme: egui::ThemePreference::System,
@@ -519,6 +528,7 @@ impl OxyApp {
     /// Un onglet vient d'être ouvert : la liste de gauche se replie, sauf si
     /// elle est fixée.
     fn tab_opened(&mut self) {
+        self.close_peek();
         if !self.config.settings.sidebar_pinned {
             self.sidebar_open = false;
         }
@@ -527,10 +537,77 @@ impl OxyApp {
     /// Déplie la liste de gauche sur un onglet (SSH, série, tunnels).
     fn open_sidebar(&mut self, tab: SideTab) {
         self.sidebar_open = true;
+        self.switch_side_tab(tab);
+    }
+
+    /// Onglet de la liste de gauche (sans la déplier).
+    fn switch_side_tab(&mut self, tab: SideTab) {
         if tab == SideTab::Serial && self.side_tab != tab {
             self.ports = crate::serial::list_ports();
         }
         self.side_tab = tab;
+    }
+
+    fn close_peek(&mut self) {
+        self.sidebar_peek = false;
+        self.peek_hover = None;
+        self.peek_away = None;
+    }
+
+    /// Liste repliée : affichée par-dessus le contenu après un court survol
+    /// de son bandeau (`strip`), refermée quand la souris s'en éloigne (sauf
+    /// pendant un menu ouvert depuis elle).
+    fn sidebar_peek(&mut self, ctx: &egui::Context, strip: egui::Rect) {
+        const OPEN_DELAY: f64 = 0.25;
+        const CLOSE_DELAY: f64 = 0.4;
+        let now = ctx.input(|i| i.time);
+        let pointer = ctx.pointer_hover_pos();
+        if !self.sidebar_peek {
+            if pointer.is_some_and(|p| strip.contains(p)) && ctx.dragged_id().is_none() {
+                let since = *self.peek_hover.get_or_insert(now);
+                if now - since >= OPEN_DELAY {
+                    self.sidebar_peek = true;
+                    self.peek_away = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs_f64(OPEN_DELAY - (now - since)));
+                }
+            } else {
+                self.peek_hover = None;
+            }
+            if !self.sidebar_peek {
+                return;
+            }
+        }
+        // Largeur de la liste dépliée (réglée en tirant son bord).
+        let width = egui::containers::panel::PanelState::load(ctx, Id::new("servers"))
+            .map(|s| s.outer_rect.width())
+            .filter(|w| *w >= 200.0)
+            .unwrap_or(300.0);
+        let frame = egui::Frame::side_top_panel(&ctx.global_style()).shadow(ctx.global_style().visuals.window_shadow);
+        let inner = egui::vec2(width, strip.height()) - frame.total_margin().sum();
+        let shown = egui::Area::new(Id::new("sidebar-peek"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(strip.right(), strip.top()))
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    ui.set_min_size(inner);
+                    ui.set_max_size(inner);
+                    self.side_panel(ui);
+                });
+            })
+            .response
+            .rect;
+        let over = pointer.is_some_and(|p| strip.contains(p) || shown.contains(p));
+        if over || egui::Popup::is_any_open(ctx) || !self.sidebar_peek {
+            self.peek_away = None;
+            return;
+        }
+        let since = *self.peek_away.get_or_insert(now);
+        if now - since >= CLOSE_DELAY {
+            self.close_peek();
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(CLOSE_DELAY - (now - since)));
+        }
     }
 
     fn show_home(&mut self) {
@@ -923,6 +1000,13 @@ impl OxyApp {
                 if ui
                     .checkbox(&mut self.config.settings.sidebar_pinned, "Fixer la liste de gauche")
                     .on_hover_text("Fixée, elle ne se replie pas à l'ouverture d'un onglet")
+                    .changed()
+                {
+                    self.save_config();
+                }
+                if ui
+                    .checkbox(&mut self.config.settings.sidebar_hover, "Liste repliée : l'afficher au survol")
+                    .on_hover_text("Survoler le bandeau d'icônes affiche la liste par-dessus le contenu")
                     .changed()
                 {
                     self.save_config();
@@ -1928,6 +2012,8 @@ impl OxyApp {
                 c.ui_theme = new.ui_theme;
                 c.ui_zoom = new.ui_zoom;
                 c.sidebar_pinned = new.sidebar_pinned;
+                c.sidebar_hover = new.sidebar_hover;
+                c.server_double_click = new.server_double_click;
                 c.terminal_theme = new.terminal_theme;
                 c.terminal_font_size = new.terminal_font_size;
                 c.scrollback = new.scrollback;
@@ -2382,10 +2468,12 @@ impl eframe::App for OxyApp {
         let expanded = egui::Panel::left("servers").resizable(true).default_size(300.0).size_range(200.0..=500.0);
         let was = self.sidebar_open;
         let mut open = was;
+        let mut strip = None;
         egui::Panel::show_switched(ui, &mut open, collapsed, expanded, |ui, expanded| {
             if expanded {
                 self.side_panel(ui);
             } else {
+                strip = Some(ui.max_rect());
                 self.sidebar_strip(ui);
             }
         });
@@ -2394,6 +2482,15 @@ impl eframe::App for OxyApp {
         // pu le changer pendant le dessin et ne doit pas être annulé.)
         if open != was {
             self.sidebar_open = open;
+        }
+        // Repliée : affichée au survol de son bandeau (si l'option est active),
+        // bandeau pris avec sa marge.
+        let strip = strip.map(|r| {
+            egui::containers::panel::PanelState::load(&ctx, Id::new("servers-collapsed")).map_or(r, |s| s.outer_rect)
+        });
+        match strip {
+            Some(strip) if !self.sidebar_open && self.config.settings.sidebar_hover => self.sidebar_peek(&ctx, strip),
+            _ => self.close_peek(),
         }
 
         // Transferts et journal : pour un onglet de fichiers ou la page des tunnels.
@@ -3031,6 +3128,42 @@ mod tests {
             assert!(rect(&app, Item::Right).top() >= rect(&app, Item::Left).bottom() - 1.0, "l'un au-dessus de l'autre à l'écran");
             app.config.settings.sidebar_pinned = false;
         }
+
+        // Liste repliée, option « au survol » (active par défaut) : affichée
+        // après un court survol du bandeau, sans se déplier ; elle reste sous
+        // la souris et se referme quand celle-ci s'éloigne.
+        app.config.settings.sidebar_pinned = false;
+        app.sidebar_open = false;
+        frame(&mut app, vec![]);
+        let in_strip = Pos2::new(SIDEBAR_STRIP / 2.0, 400.0);
+        let away = Pos2::new(1100.0, 400.0);
+        frame(&mut app, vec![Event::PointerMoved(in_strip)]);
+        assert!(!app.sidebar_peek, "pas dès le premier passage");
+        for _ in 0..8 {
+            frame(&mut app, vec![]);
+        }
+        assert!(app.sidebar_peek, "affichée après un court survol");
+        assert!(!app.sidebar_open, "sans se déplier");
+        let peek: Rect = ctx.memory(|m| m.area_rect(Id::new("sidebar-peek"))).expect("liste affichée");
+        assert!(peek.left() >= SIDEBAR_STRIP - 1.0 && peek.width() > 150.0, "à côté du bandeau : {peek:?}");
+        frame(&mut app, vec![Event::PointerMoved(peek.center())]);
+        for _ in 0..12 {
+            frame(&mut app, vec![]);
+        }
+        assert!(app.sidebar_peek, "reste affichée sous la souris");
+        frame(&mut app, vec![Event::PointerMoved(away)]);
+        for _ in 0..12 {
+            frame(&mut app, vec![]);
+        }
+        assert!(!app.sidebar_peek, "refermée quand la souris s'éloigne");
+        app.config.settings.sidebar_hover = false;
+        frame(&mut app, vec![Event::PointerMoved(in_strip)]);
+        for _ in 0..12 {
+            frame(&mut app, vec![]);
+        }
+        assert!(!app.sidebar_peek, "option désactivée : pas d'affichage au survol");
+        app.config.settings.sidebar_hover = true;
+        frame(&mut app, vec![Event::PointerMoved(away)]);
 
         // Croix dans le badge de l'onglet : ferme l'onglet (sans le sélectionner).
         // Le dernier fermé, la liste réapparaît.

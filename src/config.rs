@@ -293,6 +293,9 @@ pub struct Settings {
     pub local_bookmarks: Vec<String>,
     /// Liste de gauche fixée : elle ne se replie pas à l'ouverture d'un onglet.
     pub sidebar_pinned: bool,
+    /// Liste de gauche repliée : affichée par-dessus le contenu au survol de
+    /// son bandeau d'icônes.
+    pub sidebar_hover: bool,
     /// Barre de surveillance (processeur, mémoire, disque) sous les terminaux SSH.
     pub remote_monitor: bool,
     /// Fichiers transférés en même temps (une connexion chacun).
@@ -431,6 +434,7 @@ impl Default for Settings {
             restore_tabs: true,
             local_bookmarks: Vec::new(),
             sidebar_pinned: false,
+            sidebar_hover: true,
             remote_monitor: true,
             parallel_transfers: crate::transfer::DEFAULT_LANES,
             default_layout: None,

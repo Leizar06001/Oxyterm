@@ -363,6 +363,9 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
             ui.label("Liste de gauche");
             ui.checkbox(&mut s.sidebar_pinned, "Fixée : ne se replie pas à l'ouverture d'un onglet");
             ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut s.sidebar_hover, "Repliée : s'affiche au survol de son bandeau d'icônes");
+            ui.end_row();
             ui.label("Double-clic sur un serveur");
             egui::ComboBox::from_id_salt("prefs-server-dblclick").selected_text(s.server_double_click.label()).show_ui(ui, |ui| {
                 for o in crate::config::ServerOpen::ALL {

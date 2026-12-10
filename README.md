@@ -351,7 +351,9 @@ noms de fichiers (`src/update.rs`) : les changer des deux côtés à la fois.
 | Plusieurs terminaux dans un onglet | bouton « ⊞ » de la barre du terminal (4 au plus) |
 | Courbes d'un port série | case « 📈 Traceur » de l'onglet série |
 | Changer d'ordinateur | Fichier → Exporter la configuration…, puis Importer sur l'autre |
-| Liste de gauche | « « » la replie, « » » ou une icône du bandeau la rouvre, « 📌 » la fixe ; aussi dans le menu Affichage |
+| Liste de gauche | « « » la replie, « » » ou une icône du bandeau la rouvre, « 📌 » la fixe ; repliée, survoler son bandeau l'affiche par-dessus le contenu (désactivable) ; aussi dans le menu Affichage |
+| Serveur | double-clic : fichiers, terminal ou les deux (Préférences → Interface) ; au survol, 🖥 et 📁 à droite du nom |
+| Onglets | couleur selon le type : fichiers bleu, terminal SSH violet, terminal local sarcelle, port série rose, tunnels orange |
 | Ne plus taper le mot de passe | cocher « Mémoriser dans le trousseau du système » à la prochaine connexion |
 | Créer un tunnel | onglet « Tunnels » à gauche → ➕, ou clic droit sur un serveur |
 | Terminal SSH | accueil, ➕, ou clic droit sur un serveur → « Terminal SSH » |
@@ -390,6 +392,8 @@ restore_tabs = true            # rouvrir au lancement les onglets ouverts à la 
 terminal_font_size = 13.0
 terminal_theme = "dark"        # dark | light | solarized | gruvbox
 sidebar_pinned = false         # true : la liste de gauche ne se replie pas à l'ouverture d'un onglet
+sidebar_hover = true           # liste repliée : affichée au survol de son bandeau
+server_double_click = "files"  # files | terminal | files_terminal
 remote_monitor = true          # barre de surveillance sous les terminaux SSH
 parallel_transfers = 4         # fichiers transférés en même temps (1 à 8)
 ui_theme = "system"            # system | dark | light

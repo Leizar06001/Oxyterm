@@ -51,6 +51,7 @@ impl OxyApp {
                     .clicked()
                 {
                     self.sidebar_open = false;
+                    self.close_peek();
                 }
                 let pinned = self.config.settings.sidebar_pinned;
                 let tip = if pinned {
@@ -60,6 +61,10 @@ impl OxyApp {
                 };
                 if ui.add(egui::Button::selectable(pinned, RichText::new("📌").size(15.0)).min_size(big)).on_hover_text(tip).clicked() {
                     self.config.settings.sidebar_pinned = !pinned;
+                    // Fixée pendant l'affichage au survol : elle reste dépliée.
+                    if !pinned && self.sidebar_peek {
+                        self.sidebar_open = true;
+                    }
                     self.save_config();
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -83,7 +88,12 @@ impl OxyApp {
             });
         });
         if let Some(tab) = select {
-            self.open_sidebar(tab);
+            // Affichée au survol : change d'onglet sans se déplier.
+            if self.sidebar_peek {
+                self.switch_side_tab(tab);
+            } else {
+                self.open_sidebar(tab);
+            }
         }
         ui.separator();
         match self.side_tab {
