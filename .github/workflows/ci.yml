@@ -38,7 +38,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test
+        shell: bash
+        run: .github/scripts/test.sh
 
       - name: Compilation (release)
         run: cargo build --release
@@ -83,7 +84,8 @@ jobs:
 
       # Tests unitaires (les tests d'intégration lancent un sshd : Linux seulement).
       - name: Tests
-        run: cargo test --lib
+        shell: bash
+        run: .github/scripts/test.sh --lib
 
       - name: Compilation (release)
         run: cargo build --release
@@ -109,7 +111,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Tests
-        run: cargo test --lib
+        shell: bash
+        run: .github/scripts/test.sh --lib
 
       - name: Compilation et empaquetage (.app, .dmg)
         run: ./macos/build-app.sh
