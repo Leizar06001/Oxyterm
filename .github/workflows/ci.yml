@@ -10,9 +10,36 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Un commit poussé sur main puis étiqueté (vX.Y.Z), ou l'inverse, n'est
+# compilé qu'une fois (les machines macOS sont rares) : l'exécution de
+# l'étiquette annule celle, en cours, de la branche pour le même commit ;
+# et une branche dont le commit est déjà étiqueté ne recompile pas (voir
+# « filter »).
+concurrency:
+  group: ci-${{ github.sha }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
 jobs:
+  filter:
+    name: Commit déjà étiqueté ?
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        run: |
+          skip=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ] \
+            && git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" 'refs/tags/v*' | grep -q "^$GITHUB_SHA"; then
+            echo "Commit déjà étiqueté : compilé par l'exécution de l'étiquette."
+            skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   linux:
     name: Linux — clippy, tests, compilation
+    needs: filter
+    if: needs.filter.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,6 +99,8 @@ jobs:
 
   windows:
     name: Windows — compilation
+    needs: filter
+    if: needs.filter.outputs.skip != 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +129,8 @@ jobs:
   # un .app nu perdrait ses droits d'exécution dans l'archive des « Artifacts ».
   macos:
     name: macOS — application
+    needs: filter
+    if: needs.filter.outputs.skip != 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
