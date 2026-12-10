@@ -2,11 +2,16 @@
 //! téléchargement, vérification de l'empreinte SHA-256 et remplacement de
 //! l'exécutable, ou de l'application `Oxyterm.app` sous macOS.
 //!
-//! Chaque version publiée contient un fichier par plateforme (voir
-//! [`asset_name`]), `SHA256SUMS` et sa signature `SHA256SUMS.minisig`. La CI
-//! les publie au push d'un tag `vX.Y.Z` ; la signature est faite avec la clé
-//! secrète du dépôt (secret GitHub `MINISIGN_SECRET_KEY`) et vérifiée ici avec
-//! la clé publique `.github/minisign.pub`.
+//! Publication progressive (CI, push d'un tag `vX.Y.Z`) : la version est
+//! créée en pré-version, chaque plateforme y dépose son fichier (voir
+//! [`asset_name`]) et sa signature `<fichier>.minisig` dès qu'il est compilé ;
+//! quand toutes y sont, `SHA256SUMS` et sa signature `SHA256SUMS.minisig` sont
+//! ajoutés et la version devient la dernière publiée. Oxyterm prend la plus
+//! récente qui contient déjà son fichier signé (les versions antérieures à
+//! 0.2.2 ne lisaient que la dernière publiée et `SHA256SUMS`). Les signatures
+//! sont faites avec la clé secrète du dépôt (secret GitHub
+//! `MINISIGN_SECRET_KEY`) et vérifiées ici avec la clé publique
+//! `.github/minisign.pub`.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -38,15 +43,17 @@ pub struct Release {
     /// Page de la version sur GitHub.
     pub page: String,
     asset: Option<Asset>,
+    /// Signature du fichier de cette plateforme (`<fichier>.minisig`).
+    asset_sig: Option<Asset>,
     sums: Option<Asset>,
     sums_sig: Option<Asset>,
 }
 
 impl Release {
-    /// La version contient un fichier pour cette plateforme, ses empreintes
-    /// et leur signature.
+    /// La version contient un fichier pour cette plateforme et de quoi le
+    /// vérifier : sa propre signature, ou les empreintes signées.
     pub fn installable(&self) -> bool {
-        self.asset.is_some() && self.sums.is_some() && self.sums_sig.is_some()
+        self.asset.is_some() && (self.asset_sig.is_some() || (self.sums.is_some() && self.sums_sig.is_some()))
     }
 }
 
@@ -66,6 +73,8 @@ struct ApiRelease {
     html_url: String,
     #[serde(default)]
     assets: Vec<Asset>,
+    #[serde(default)]
+    draft: bool,
 }
 
 /// AppImage en cours d'exécution (variable posée par son lanceur).
@@ -116,18 +125,44 @@ fn agent() -> ureq::Agent {
         .new_agent()
 }
 
-/// Dernière version publiée, si elle est plus récente que celle-ci.
+/// Version plus récente que celle-ci, si elle existe : la plus récente qui
+/// contient déjà le fichier signé de cette plateforme (même si les autres
+/// plateformes sont encore en cours de publication).
 pub fn check() -> Result<Option<Release>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=10");
     let mut resp = match agent().get(&url).header("Accept", "application/vnd.github+json").call() {
         Ok(r) => r,
-        // Aucune version publiée.
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
         Err(ureq::Error::StatusCode(403 | 429)) => bail!("GitHub limite le nombre de requêtes, réessayez plus tard"),
         Err(e) => bail!("GitHub injoignable : {e}"),
     };
-    let api: ApiRelease = resp.body_mut().read_json().context("réponse de GitHub illisible")?;
-    Ok(release_from(api, CURRENT, asset_name().as_deref()))
+    let list: Vec<ApiRelease> = resp.body_mut().read_json().context("réponse de GitHub illisible")?;
+    Ok(pick_release(list, CURRENT, asset_name().as_deref()))
+}
+
+/// Parmi les versions publiées, plus récentes que `current` : la plus récente
+/// installable sur cette plateforme ; à défaut, la plus récente complète
+/// (empreintes publiées), signalée sans pouvoir être installée. Une version
+/// en cours de publication sans le fichier de cette plateforme est ignorée.
+/// Seuls les tags `vX.Y.Z` comptent : une pré-version de la CI est une
+/// version en cours de publication, pas une version d'essai.
+fn pick_release(list: Vec<ApiRelease>, current: &str, asset: Option<&str>) -> Option<Release> {
+    let mut candidates: Vec<Release> = list
+        .into_iter()
+        .filter(|r| !r.draft && is_plain_version(&r.tag_name))
+        .filter_map(|r| release_from(r, current, asset))
+        .collect();
+    candidates.sort_by_key(|r| std::cmp::Reverse(parse_version(&r.version)));
+    match candidates.iter().position(Release::installable) {
+        Some(i) => Some(candidates.swap_remove(i)),
+        None => candidates.into_iter().find(|r| r.sums.is_some()),
+    }
+}
+
+/// `v1.2.3` (sans suffixe comme `-beta`).
+fn is_plain_version(tag: &str) -> bool {
+    let core = tag.trim().trim_start_matches('v');
+    !core.contains(['-', '+']) && parse_version(core).is_some()
 }
 
 fn release_from(api: ApiRelease, current: &str, asset: Option<&str>) -> Option<Release> {
@@ -138,6 +173,7 @@ fn release_from(api: ApiRelease, current: &str, asset: Option<&str>) -> Option<R
     let find = |name: &str| api.assets.iter().find(|a| a.name == name).cloned();
     Some(Release {
         asset: asset.and_then(find),
+        asset_sig: asset.and_then(|a| find(&format!("{a}.minisig"))),
         sums: find(SUMS),
         sums_sig: find(SUMS_SIG),
         version,
@@ -157,9 +193,27 @@ fn expected_sum(sums: &str, name: &str) -> Option<String> {
 /// Vérifie que `data` (le fichier des empreintes) est signé par la clé des
 /// versions d'Oxyterm.
 fn verify_signature(data: &[u8], signature: &str) -> Result<()> {
+    verify_signed(data, signature).map(|_| ())
+}
+
+/// Vérifie la signature et renvoie son commentaire signé.
+fn verify_signed(data: &[u8], signature: &str) -> Result<String> {
     let key = minisign_verify::PublicKey::decode(PUBLIC_KEY).map_err(|e| anyhow!("clé publique illisible : {e}"))?;
     let sig = minisign_verify::Signature::decode(signature).map_err(|e| anyhow!("signature illisible : {e}"))?;
-    key.verify(data, &sig, false).map_err(|_| anyhow!("signature de {SUMS} invalide, mise à jour refusée"))
+    key.verify(data, &sig, false).map_err(|_| anyhow!("signature de {SUMS} invalide, mise à jour refusée"))?;
+    Ok(sig.trusted_comment().to_string())
+}
+
+/// Signature d'un fichier publié : valide, et faite pour ce fichier de cette
+/// version (commentaire signé « Oxyterm vX.Y.Z fichier », posé par la CI) :
+/// un ancien fichier signé ne peut pas être servi sous un autre numéro.
+fn verify_asset(data: &[u8], signature: &str, version: &str, name: &str) -> Result<()> {
+    let comment = verify_signed(data, signature).map_err(|_| anyhow!("signature de {name} invalide, fichier abandonné"))?;
+    let expected = format!("Oxyterm v{version} {name}");
+    if comment != expected {
+        bail!("signature de {name} faite pour « {comment} » et non « {expected} », fichier abandonné");
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -273,8 +327,6 @@ pub fn install(release: &Release, progress: &mut dyn FnMut(u64, u64)) -> Result<
         .asset
         .as_ref()
         .ok_or_else(|| anyhow!("la version {} ne contient pas de fichier pour cette plateforme", release.version))?;
-    let sums = release.sums.as_ref().ok_or_else(|| anyhow!("la version {} n'a pas de fichier {SUMS}", release.version))?;
-    let sig = release.sums_sig.as_ref().ok_or_else(|| anyhow!("la version {} n'est pas signée", release.version))?;
     let fetch = |a: &Asset| {
         agent()
             .get(&a.browser_download_url)
@@ -282,23 +334,46 @@ pub fn install(release: &Release, progress: &mut dyn FnMut(u64, u64)) -> Result<
             .and_then(|mut r| r.body_mut().read_to_string())
             .map_err(|e| anyhow!("lecture de {} impossible : {e}", a.name))
     };
-    let sums_text = fetch(sums)?;
-    verify_signature(sums_text.as_bytes(), &fetch(sig)?)?;
-    let expected = expected_sum(&sums_text, &asset.name).ok_or_else(|| anyhow!("{} absent de {SUMS}", asset.name))?;
+    // Vérification : signature du fichier lui-même, sinon son empreinte tirée
+    // de SHA256SUMS signé (versions publiées avant la publication progressive).
+    let check = match &release.asset_sig {
+        Some(sig) => Check::Signature(fetch(sig)?),
+        None => {
+            let unsigned = || anyhow!("la version {} n'est pas signée", release.version);
+            let sums = release.sums.as_ref().ok_or_else(unsigned)?;
+            let sig = release.sums_sig.as_ref().ok_or_else(unsigned)?;
+            let sums_text = fetch(sums)?;
+            verify_signature(sums_text.as_bytes(), &fetch(sig)?)?;
+            Check::Sum(expected_sum(&sums_text, &asset.name).ok_or_else(|| anyhow!("{} absent de {SUMS}", asset.name))?)
+        }
+    };
 
     let target = Target::current()?;
     let stage = target.stage_dir()?;
     let result = (|| {
         let file = stage.join(&asset.name);
         let digest = download(&asset.browser_download_url, asset.size, &file, progress)?;
-        if digest != expected {
-            bail!("empreinte SHA-256 incorrecte, fichier abandonné");
+        match &check {
+            Check::Sum(expected) if digest != *expected => bail!("empreinte SHA-256 incorrecte, fichier abandonné"),
+            Check::Sum(_) => {}
+            Check::Signature(sig) => {
+                let data = fs::read(&file).with_context(|| format!("relecture de {}", file.display()))?;
+                verify_asset(&data, sig, &release.version, &asset.name)?;
+            }
         }
         put_in_place(&target, &file, &stage)
     })();
     let _ = fs::remove_dir_all(&stage);
     result?;
     Ok(Relaunch(target.path().to_path_buf()))
+}
+
+/// Moyen de vérifier le fichier téléchargé.
+enum Check {
+    /// Signature minisign du fichier.
+    Signature(String),
+    /// Empreinte SHA-256 attendue (SHA256SUMS signé).
+    Sum(String),
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -422,6 +497,36 @@ mod tests {
         assert!(release_from(api, "0.1.0", None).is_none(), "même version : rien à faire");
     }
 
+    /// Version de la liste de GitHub, avec ces fichiers.
+    fn api(tag: &str, files: &[&str]) -> ApiRelease {
+        let assets: Vec<String> = files
+            .iter()
+            .map(|f| format!(r#"{{"name":"{f}","browser_download_url":"https://example.invalid/{f}","size":1}}"#))
+            .collect();
+        serde_json::from_str(&format!(r#"{{"tag_name":"{tag}","html_url":"x","assets":[{}]}}"#, assets.join(","))).unwrap()
+    }
+
+    #[test]
+    fn progressive_releases() {
+        const LINUX: &str = "oxyterm-linux-x86_64";
+        let full = [LINUX, "oxyterm-windows-x86_64.exe", SUMS, SUMS_SIG];
+        let pick = |list: Vec<ApiRelease>| pick_release(list, "0.2.1", Some(LINUX)).map(|r| (r.version.clone(), r.installable()));
+        // En cours de publication, mais le fichier signé de cette plateforme est là.
+        assert_eq!(pick(vec![api("v0.2.3", &[LINUX, "oxyterm-linux-x86_64.minisig"]), api("v0.2.2", &full)]), Some(("0.2.3".into(), true)));
+        // En cours sans ce fichier : la précédente, complète.
+        assert_eq!(pick(vec![api("v0.2.3", &["Oxyterm-macos-arm64.zip"]), api("v0.2.2", &full)]), Some(("0.2.2".into(), true)));
+        // En cours sans ce fichier, rien d'autre : rien à signaler.
+        assert_eq!(pick(vec![api("v0.2.3", &["Oxyterm-macos-arm64.zip", "Oxyterm-macos-arm64.zip.minisig"])]), None);
+        // Complète mais sans fichier pour ce système : signalée, non installable.
+        assert_eq!(pick(vec![api("v0.2.3", &["oxyterm-windows-x86_64.exe", SUMS, SUMS_SIG])]), Some(("0.2.3".into(), false)));
+        // Fichier sans signature : pas installable.
+        assert_eq!(pick(vec![api("v0.2.3", &[LINUX])]), None);
+        // Brouillons, étiquettes d'essai et versions anciennes : ignorés.
+        let mut draft = api("v0.3.0", &full);
+        draft.draft = true;
+        assert_eq!(pick(vec![draft, api("v0.4.0-beta", &full), api("v0.2.1", &full), api("v0.1.0", &full)]), None);
+    }
+
     #[test]
     fn app_bundle() {
         assert_eq!(
@@ -496,6 +601,24 @@ mod tests {
     /// Signature d'essai faite avec la clé secrète des versions (message
     /// « oxyterm-test\\n ») : la clé publique intégrée la reconnaît.
     const TEST_SIGNATURE: &str = "untrusted comment: signature from rsign secret key\nRUR5Ekbi8kU3DqzZdWIo8o8xtpeC2I7xE45VIShXIKY/cyzimbIak1JVeminQrYAFlQXWT05BIyuty7jfumPAHK2c/uNfUpyxwQ=\ntrusted comment: essai\n39nTMlwwBclkoUUAA3Vf9TUym0V0to/asbzy3qrLktR0wd7decGi/kGCcxEljP1fG+yP+tTF0aFGWAUqCfwsBg==";
+
+    /// Signature d'essai d'un fichier publié, faite avec la clé des versions
+    /// et le commentaire que pose la CI (contenu « contenu du fichier »).
+    const TEST_ASSET_SIGNATURE: &str = "untrusted comment: signature from rsign secret key\nRUR5Ekbi8kU3Dvad13a0TmkTqerKpvy6x5I83tBF0bhSKMpehaY2swh6JfKmSWEq8yJLVLIGlwiV+vOuAqA1g7O7M/868XZ0AwQ=\ntrusted comment: Oxyterm v9.9.9 fichier-essai\nGj30f536naUiNZ/8Em8jMTacqTFUpdgv51/T45h9Bs1YX/biAzWRhvoms6DY/Cp6FljzFf6RiGi1mLU/c50RBQ==";
+
+    #[test]
+    fn asset_signature_is_bound_to_version_and_file() {
+        verify_asset(b"contenu du fichier", TEST_ASSET_SIGNATURE, "9.9.9", "fichier-essai").unwrap();
+        assert!(verify_asset(b"contenu du fichier", TEST_ASSET_SIGNATURE, "9.9.8", "fichier-essai").is_err(), "autre version");
+        assert!(verify_asset(b"contenu du fichier", TEST_ASSET_SIGNATURE, "9.9.9", "autre-fichier").is_err(), "autre fichier");
+        assert!(verify_asset(b"contenu modifie", TEST_ASSET_SIGNATURE, "9.9.9", "fichier-essai").is_err(), "contenu modifié");
+        // Signature d'essai : commentaire signé « essai ».
+        let comment = verify_signed(b"oxyterm-test\n", TEST_SIGNATURE).unwrap();
+        assert_eq!(comment, "essai");
+        let err = verify_asset(b"oxyterm-test\n", TEST_SIGNATURE, "0.2.3", "oxyterm-linux-x86_64").unwrap_err();
+        assert!(format!("{err}").contains("Oxyterm v0.2.3 oxyterm-linux-x86_64"), "{err}");
+        assert!(verify_asset(b"autre contenu", TEST_SIGNATURE, "0.2.3", "x").is_err());
+    }
 
     #[test]
     fn release_signature() {

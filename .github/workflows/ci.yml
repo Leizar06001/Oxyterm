@@ -182,13 +182,16 @@ jobs:
             target/release/Oxyterm-macos-*.zip
           if-no-files-found: error
 
-  # Tag vX.Y.Z : publie une version GitHub (« Releases ») avec les fichiers de
-  # chaque plateforme et leurs empreintes. La mise à jour intégrée
-  # (src/update.rs) cherche ces noms de fichiers : ne pas les changer seuls.
-  release:
-    name: Publication de la version
+  # Tag vX.Y.Z : publication progressive (les machines macOS peuvent tarder).
+  # La version GitHub est créée tout de suite en pré-version ; chaque système
+  # y ajoute ses fichiers signés dès qu'ils sont compilés (publish-*) ; quand
+  # les trois y sont, SHA256SUMS signé est ajouté (pour les versions
+  # d'Oxyterm antérieures à 0.2.2) et la version devient la dernière publiée.
+  # La mise à jour intégrée (src/update.rs) cherche ces noms de fichiers : ne
+  # pas les changer seuls. Signature : .github/scripts/publish.sh.
+  release-create:
+    name: Version — création (pré-version)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -203,11 +206,92 @@ jobs:
             exit 1
           fi
 
+      - name: Pré-version GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+              --title "Oxyterm ${GITHUB_REF_NAME#v}" --generate-notes
+          fi
+
+  publish-linux:
+    name: Version — fichiers Linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-create, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: oxyterm-linux-x86_64
+          path: dist
+      - name: Fichiers signés
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          mv dist/oxyterm dist/oxyterm-linux-x86_64
+          .github/scripts/publish.sh dist/oxyterm-linux-x86_64 dist/*.deb dist/Oxyterm-x86_64.AppImage
+
+  publish-windows:
+    name: Version — fichiers Windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-create, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: oxyterm-windows-x86_64
+          path: dist
+      - name: Fichiers signés
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          mv dist/oxyterm.exe dist/oxyterm-windows-x86_64.exe
+          .github/scripts/publish.sh dist/oxyterm-windows-x86_64.exe
+
+  publish-macos:
+    name: Version — fichiers macOS
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-create, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: oxyterm-macos-arm64
+          path: dist
+      - name: Fichiers signés
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: .github/scripts/publish.sh dist/Oxyterm-*.dmg dist/Oxyterm-macos-arm64.zip
+
+  release-complete:
+    name: Version — empreintes, dernière version
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-linux, publish-windows, publish-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-
-      - name: Fichiers et empreintes
+      - name: SHA256SUMS signé, version publiée
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           mkdir dist
           cp artifacts/oxyterm-linux-x86_64/oxyterm dist/oxyterm-linux-x86_64
@@ -215,32 +299,6 @@ jobs:
           cp artifacts/oxyterm-linux-x86_64/Oxyterm-x86_64.AppImage dist/
           cp artifacts/oxyterm-windows-x86_64/oxyterm.exe dist/oxyterm-windows-x86_64.exe
           cp artifacts/oxyterm-macos-arm64/* dist/
-          cd dist
-          sha256sum * > SHA256SUMS
-          cat SHA256SUMS
-
-      # Signature des empreintes : la mise à jour intégrée refuse une version
-      # non signée par la clé du dépôt (.github/minisign.pub).
-      - name: Signature (minisign)
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-        run: |
-          if [ -z "$MINISIGN_SECRET_KEY" ]; then
-            echo "::error::Secret MINISIGN_SECRET_KEY absent (Settings > Secrets and variables > Actions)"
-            exit 1
-          fi
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
-          key="$RUNNER_TEMP/minisign.key"
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          minisign -S -s "$key" -m dist/SHA256SUMS -t "Oxyterm $GITHUB_REF_NAME"
-          rm -f "$key"
-          minisign -V -p .github/minisign.pub -m dist/SHA256SUMS
-
-      - name: Version GitHub
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "Oxyterm ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          .github/scripts/publish.sh dist/SHA256SUMS
+          gh release edit "$GITHUB_REF_NAME" --prerelease=false --latest

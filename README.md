@@ -293,10 +293,18 @@ copie de cette clé en lieu sûr ; si elle est perdue, une nouvelle paire impose
 manuelle de la version qui l'introduit.
 
 1. Changer `version` dans `Cargo.toml` (par exemple `0.2.0`), puis commit.
-2. `git tag v0.2.0 && git push origin v0.2.0`
+2. `git tag -a v0.2.0 -m "Oxyterm 0.2.0" && git push origin main v0.2.0` (le commit n'est compilé
+   qu'une fois).
 
-La CI compile les trois plateformes puis crée la version GitHub « Oxyterm 0.2.0 » (notes générées
-à partir des commits) avec :
+Publication progressive (les machines macOS de GitHub peuvent tarder) : la version GitHub
+« Oxyterm 0.2.0 » est créée tout de suite en pré-version (notes générées à partir des commits) ;
+chaque système y ajoute ses fichiers, chacun avec sa signature `<fichier>.minisig`, dès qu'il est
+compilé ; quand les trois y sont, `SHA256SUMS` signé est ajouté et la version devient la dernière
+publiée. Oxyterm (depuis 0.2.2) propose la version dès que le fichier de son système est arrivé ;
+les versions antérieures attendent qu'elle soit complète. Un système en échec (ou une machine
+macOS jamais attribuée) se relance seul depuis la page de l'exécution (« Re-run failed jobs »).
+
+Fichiers publiés :
 
 | Fichier | Contenu |
 |---|---|
@@ -306,7 +314,8 @@ La CI compile les trois plateformes puis crée la version GitHub « Oxyterm 0.2.
 | `oxyterm-windows-x86_64.exe` | exécutable Windows |
 | `Oxyterm-0.2.0-macos-arm64.dmg` | image disque macOS, pour une première installation |
 | `Oxyterm-macos-arm64.zip` | `Oxyterm.app` zippée, pour la mise à jour intégrée |
-| `SHA256SUMS` | empreintes des fichiers |
+| `<fichier>.minisig` | signature de chaque fichier (commentaire signé « Oxyterm v0.2.0 fichier ») |
+| `SHA256SUMS` | empreintes des fichiers (ajoutées en dernier) |
 | `SHA256SUMS.minisig` | signature des empreintes |
 
 La publication échoue si le tag ne correspond pas à la version de `Cargo.toml`. Les programmes
