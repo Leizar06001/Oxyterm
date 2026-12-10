@@ -247,7 +247,7 @@ de la nouvelle version.
 
 ### Windows et macOS
 
-Le même code compile sous Windows (libssh2 y utilise la cryptographie du système, sans OpenSSL) :
+Le même code compile sous Windows (libssh2 y utilise OpenSSL, compilé avec le programme : la cryptographie de Windows n'a ni Ed25519 ni ECDSA, que les serveurs récents exigent) :
 `cargo build --release`.
 
 Sous macOS, `./macos/build-app.sh` compile et produit l'application `target/release/Oxyterm.app`

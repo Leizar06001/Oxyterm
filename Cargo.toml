@@ -48,8 +48,13 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 
+# Windows : libssh2 avec OpenSSL (compilé avec le programme) plutôt que la
+# cryptographie de Windows (WinCNG), qui n'a ni Ed25519 (curve25519, clés
+# ssh-ed25519) ni ECDSA : sans eux, les serveurs récents refusent l'échange
+# de clés.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+ssh2 = { version = "0.9", features = ["openssl-on-win32", "vendored-openssl"] }
 
 # Windows : icône et informations de version intégrées à l'exécutable (build.rs).
 [target.'cfg(windows)'.build-dependencies]

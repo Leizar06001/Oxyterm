@@ -158,7 +158,19 @@ pub fn connect_session(params: &ConnectParams, cache: &AuthCache, prompter: &dyn
     let _ = sess.method_pref(MethodType::HostKey, &prefs);
     sess.set_tcp_stream(tcp);
     prompter.status("Négociation SSH…");
-    sess.handshake().map_err(|e| anyhow!("Échec de la négociation SSH : {}", describe(&e)))?;
+    if let Err(e) = sess.handshake() {
+        let mut msg = format!("Échec de la négociation SSH : {}", describe(&e));
+        // Aucun algorithme commun : dire lesquels le serveur propose (par
+        // une connexion directe, impossible derrière un rebond).
+        if e.code() == ErrorCode::Session(-5)
+            && prof.jump_via.is_none()
+            && let Some(detail) = explain_kex_failure(&sess, host, prof.port, params.connect_timeout)
+        {
+            msg.push('\n');
+            msg.push_str(&detail);
+        }
+        bail!(msg);
+    }
 
     verify_host_key(&sess, params, &known, cache, prompter)?;
 
@@ -360,6 +372,115 @@ pub fn describe(e: &ssh2::Error) -> String {
         },
     };
     msg.to_string()
+}
+
+/// Algorithmes annoncés par un serveur SSH : échange de clés, clé d'hôte,
+/// chiffrement et intégrité (sens client → serveur).
+#[derive(Debug, PartialEq)]
+pub struct ServerAlgorithms {
+    pub kex: Vec<String>,
+    pub host_key: Vec<String>,
+    pub cipher: Vec<String>,
+    pub mac: Vec<String>,
+}
+
+/// Lit le message KEXINIT du serveur, envoyé en clair avant toute
+/// négociation : la liste des algorithmes qu'il accepte.
+pub fn server_algorithms(host: &str, port: u16, timeout: Duration) -> Option<ServerAlgorithms> {
+    use std::io::{Read, Write};
+    let addr = (host, port).to_socket_addrs().ok()?.next()?;
+    let mut tcp = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    tcp.set_read_timeout(Some(timeout)).ok()?;
+    tcp.set_write_timeout(Some(timeout)).ok()?;
+    // Bannière du serveur (des lignes peuvent la précéder).
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    for _ in 0..16 * 1024 {
+        tcp.read_exact(&mut byte).ok()?;
+        line.push(byte[0]);
+        if byte[0] == b'\n' {
+            if line.starts_with(b"SSH-") {
+                break;
+            }
+            line.clear();
+        }
+    }
+    if !line.starts_with(b"SSH-") {
+        return None;
+    }
+    tcp.write_all(b"SSH-2.0-Oxyterm\r\n").ok()?;
+    let mut len = [0u8; 4];
+    tcp.read_exact(&mut len).ok()?;
+    let len = u32::from_be_bytes(len) as usize;
+    if !(6..=256 * 1024).contains(&len) {
+        return None;
+    }
+    let mut packet = vec![0u8; len];
+    tcp.read_exact(&mut packet).ok()?;
+    parse_kexinit(&packet)
+}
+
+/// Paquet SSH non chiffré (longueur de bourrage, contenu, bourrage) portant
+/// un SSH_MSG_KEXINIT.
+fn parse_kexinit(packet: &[u8]) -> Option<ServerAlgorithms> {
+    let padding = *packet.first()? as usize;
+    let payload = packet.get(1..packet.len().checked_sub(padding)?)?;
+    if *payload.first()? != 20 {
+        return None;
+    }
+    let mut rest = payload.get(17..)?; // type + 16 octets aléatoires
+    let mut lists = Vec::new();
+    for _ in 0..6 {
+        let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let text = std::str::from_utf8(rest.get(4..4 + n)?).ok()?;
+        lists.push(text.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>());
+        rest = &rest[4 + n..];
+    }
+    let mut it = lists.into_iter();
+    let kex = it.next()?;
+    let host_key = it.next()?;
+    let cipher = it.next()?;
+    let _cipher_sc = it.next()?;
+    let mac = it.next()?;
+    Some(ServerAlgorithms { kex, host_key, cipher, mac })
+}
+
+/// Explication d'un échec de l'échange de clés : catégories sans algorithme
+/// commun entre le serveur et Oxyterm.
+fn explain_kex_failure(sess: &Session, host: &str, port: u16, timeout: Duration) -> Option<String> {
+    let server = server_algorithms(host, port, timeout)?;
+    let lines = missing_algorithms(&server, |m| sess.supported_algs(m).map(|v| v.iter().map(|s| s.to_string()).collect()).unwrap_or_default());
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn missing_algorithms(server: &ServerAlgorithms, ours: impl Fn(MethodType) -> Vec<String>) -> Vec<String> {
+    let mut lines = Vec::new();
+    // AEAD (chacha20-poly1305, aes-gcm) : pas de MAC séparé à comparer.
+    let mut categories = vec![
+        ("échange de clés", &server.kex, MethodType::Kex),
+        ("clé d'hôte", &server.host_key, MethodType::HostKey),
+        ("chiffrement", &server.cipher, MethodType::CryptCs),
+    ];
+    let ours_cipher = ours(MethodType::CryptCs);
+    let aead = server.cipher.iter().any(|c| ours_cipher.contains(c) && (c.contains("gcm") || c.contains("poly1305")));
+    if !aead {
+        categories.push(("intégrité (MAC)", &server.mac, MethodType::MacCs));
+    }
+    // Marqueurs d'extensions du protocole, pas de vrais algorithmes.
+    let real = |list: &[String]| -> Vec<String> {
+        list.iter().filter(|a| !a.starts_with("ext-info-") && !a.starts_with("kex-strict-")).cloned().collect()
+    };
+    for (label, theirs, method) in categories {
+        let (theirs, ours) = (real(theirs), real(&ours(method)));
+        if !theirs.is_empty() && !theirs.iter().any(|a| ours.contains(a)) {
+            lines.push(format!(
+                "• {label} : le serveur accepte {} ; Oxyterm connaît {}",
+                theirs.join(", "),
+                ours.join(", ")
+            ));
+        }
+    }
+    lines
 }
 
 /// Suivi des essais de clés : évite d'essayer deux fois la même clé (agent
@@ -958,6 +1079,63 @@ mod tests {
 
     fn ask(k: &mut KbdPrompter, text: &'static str, echo: bool) -> Vec<String> {
         k.prompt("alice", "", &[ssh2::Prompt { text: Cow::Borrowed(text), echo }])
+    }
+
+    /// Paquet KEXINIT construit à la main : listes relues, et catégories
+    /// sans algorithme commun signalées.
+    #[test]
+    fn kexinit_parsing() {
+        let lists = [
+            "sntrup761x25519-sha512@openssh.com,curve25519-sha256",
+            "ssh-ed25519",
+            "chacha20-poly1305@openssh.com",
+            "chacha20-poly1305@openssh.com",
+            "hmac-sha2-256-etm@openssh.com",
+            "hmac-sha2-256-etm@openssh.com",
+            "none",
+            "none",
+            "",
+            "",
+        ];
+        let mut payload = vec![20u8];
+        payload.extend_from_slice(&[0u8; 16]);
+        for l in lists {
+            payload.extend_from_slice(&(l.len() as u32).to_be_bytes());
+            payload.extend_from_slice(l.as_bytes());
+        }
+        payload.extend_from_slice(&[0, 0, 0, 0, 0]);
+        let mut packet = vec![4u8];
+        packet.extend_from_slice(&payload);
+        packet.extend_from_slice(&[0u8; 4]);
+        let algos = parse_kexinit(&packet).unwrap();
+        assert_eq!(algos.kex, ["sntrup761x25519-sha512@openssh.com", "curve25519-sha256"]);
+        assert_eq!(algos.host_key, ["ssh-ed25519"]);
+        // Comme libssh2 avec WinCNG : ni curve25519, ni ed25519, ni chacha20.
+        let wincng = |m: MethodType| -> Vec<String> {
+            match m {
+                MethodType::Kex => vec!["diffie-hellman-group14-sha256".into()],
+                MethodType::HostKey => vec!["rsa-sha2-512".into(), "ssh-rsa".into()],
+                MethodType::CryptCs => vec!["aes256-ctr".into()],
+                _ => vec!["hmac-sha2-256".into()],
+            }
+        };
+        let lines = missing_algorithms(&algos, wincng);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].starts_with("• échange de clés") && lines[0].contains("curve25519-sha256"));
+        assert!(lines[1].contains("ssh-ed25519"));
+        // Avec curve25519 et chacha20 connus : plus que la clé d'hôte (et pas de MAC à comparer).
+        let openssl = |m: MethodType| -> Vec<String> {
+            match m {
+                MethodType::Kex => vec!["curve25519-sha256".into()],
+                MethodType::HostKey => vec!["rsa-sha2-512".into()],
+                MethodType::CryptCs => vec!["chacha20-poly1305@openssh.com".into()],
+                _ => vec!["hmac-sha2-256".into()],
+            }
+        };
+        let lines = missing_algorithms(&algos, openssl);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("• clé d'hôte"));
+        assert!(parse_kexinit(&[0, 21, 0]).is_none(), "autre message que KEXINIT");
     }
 
     /// Vieux serveurs (dropbear des routeurs) : ssh-rsa et hmac-sha1 doivent
