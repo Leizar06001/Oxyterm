@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use chrono::Local;
-use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit, Ui};
+use eframe::egui::{self, Align, Color32, Layout, TextEdit, Ui};
 
 use crate::config::SerialProfile;
 use crate::serial::{self, BAUD_RATES, FlowOpt, LineEnding, ParityOpt, PortInfo, SerialCmd, SerialEvent, SerialHandle, SerialSettings};
@@ -392,13 +392,13 @@ impl SerialTab {
         // Ligne 2 : lignes de contrôle, saisie, outils.
         ui.horizontal(|ui| {
             ui.add_enabled_ui(open, |ui| {
-                if ui.selectable_label(self.dtr, "DTR").on_hover_text("Data Terminal Ready").clicked() {
+                if super::style::toggle(ui, self.dtr, "DTR").on_hover_text("Data Terminal Ready").clicked() {
                     self.dtr = !self.dtr;
                     if let Some(h) = &self.handle {
                         h.send(SerialCmd::SetDtr(self.dtr));
                     }
                 }
-                if ui.selectable_label(self.rts, "RTS").on_hover_text("Request To Send").clicked() {
+                if super::style::toggle(ui, self.rts, "RTS").on_hover_text("Request To Send").clicked() {
                     self.rts = !self.rts;
                     if let Some(h) = &self.handle {
                         h.send(SerialCmd::SetRts(self.rts));
@@ -541,29 +541,38 @@ impl SerialTab {
 
 /// Réglages du format de la liaison (bits, parité, stop, contrôle de flux).
 pub fn format_ui(ui: &mut Ui, s: &mut SerialSettings) {
-    ui.label(RichText::new("Bits de données").strong());
+    egui::Grid::new("serial-format").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| format_rows(ui, s));
+}
+
+/// Format de la liaison : une ligne de grille (libellé, choix) par réglage.
+pub fn format_rows(ui: &mut Ui, s: &mut SerialSettings) {
+    ui.label("Bits de données");
     ui.horizontal(|ui| {
         for b in [8u8, 7, 6, 5] {
             ui.radio_value(&mut s.data_bits, b, b.to_string());
         }
     });
-    ui.label(RichText::new("Parité").strong());
+    ui.end_row();
+    ui.label("Parité");
     ui.horizontal(|ui| {
         ui.radio_value(&mut s.parity, ParityOpt::None, "Aucune");
         ui.radio_value(&mut s.parity, ParityOpt::Even, "Paire");
         ui.radio_value(&mut s.parity, ParityOpt::Odd, "Impaire");
     });
-    ui.label(RichText::new("Bits de stop").strong());
+    ui.end_row();
+    ui.label("Bits de stop");
     ui.horizontal(|ui| {
         ui.radio_value(&mut s.stop_bits, 1, "1");
         ui.radio_value(&mut s.stop_bits, 2, "2");
     });
-    ui.label(RichText::new("Contrôle de flux").strong());
+    ui.end_row();
+    ui.label("Contrôle de flux");
     ui.horizontal(|ui| {
         ui.radio_value(&mut s.flow, FlowOpt::None, "Aucun");
         ui.radio_value(&mut s.flow, FlowOpt::Hardware, "RTS/CTS");
         ui.radio_value(&mut s.flow, FlowOpt::Software, "XON/XOFF");
     });
+    ui.end_row();
 }
 
 /// Ajoute l'heure `now` (en atténué) au début de chaque ligne de `data`.

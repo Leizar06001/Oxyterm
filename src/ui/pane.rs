@@ -106,6 +106,8 @@ pub struct PaneOpts<'a> {
     pub bookmarks: Option<&'a [String]>,
     /// Flèche vers l'autre explorateur, d'après sa place (➡ ⬅ ⬆ ⬇).
     pub arrow: &'a str,
+    /// Message du volet vide pendant l'attente (« Connexion à … »).
+    pub waiting: Option<&'a str>,
 }
 
 impl PaneState {
@@ -246,7 +248,7 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
     // --- En-tête : titre + boutons ---
     ui.horizontal(|ui| {
         header(ui);
-        if pane.loading {
+        if pane.loading && !pane.entries.is_empty() {
             ui.spinner();
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -356,7 +358,7 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
         .id_salt(("pane-hscroll", opts.tab, left))
         .auto_shrink([false, false])
         .max_height(table_h);
-    hscroll.show(ui, |ui| {
+    let table_out = hscroll.show(ui, |ui| {
         let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(table_w, table_h));
         let mut scope = egui::UiBuilder::new().max_rect(rect);
         if !enabled {
@@ -399,7 +401,11 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
             table
                 .header(row_h + 2.0, |mut h| {
                     h.col(|ui| header(ui, "Nom", SortKey::Name, pane, &mut sort_clicked));
-                    h.col(|ui| header(ui, "Taille", SortKey::Size, pane, &mut sort_clicked));
+                    h.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            header(ui, "Taille", SortKey::Size, pane, &mut sort_clicked)
+                        });
+                    });
                     h.col(|ui| header(ui, "Modifié", SortKey::Modified, pane, &mut sort_clicked));
                     h.col(|ui| header(ui, "Droits", SortKey::Mode, pane, &mut sort_clicked));
                 })
@@ -446,7 +452,9 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
                         });
                         row.col(|ui| {
                             if !e.is_dir {
-                                ui.label(fsentry::format_size(e.size));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(fsentry::format_size(e.size));
+                                });
                             }
                         });
                         row.col(|ui| {
@@ -537,6 +545,20 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
             }
         });
     });
+    // Volet encore vide pendant une connexion ou un chargement : roue et
+    // message au milieu.
+    if pane.loading && pane.entries.is_empty() {
+        let c = table_out.inner_rect.center();
+        // Dessinée sans prendre de place : le pied du volet reste en bas.
+        egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(c - egui::vec2(0.0, 14.0), egui::vec2(20.0, 20.0)));
+        ui.painter().text(
+            c + egui::vec2(0.0, 12.0),
+            egui::Align2::CENTER_CENTER,
+            opts.waiting.unwrap_or("Chargement…"),
+            egui::TextStyle::Body.resolve(ui.style()),
+            ui.visuals().weak_text_color(),
+        );
+    }
     // Une colonne redimensionnée change la largeur minimale du tableau :
     // nouvelle image tout de suite pour l'appliquer.
     if let Some(w) = seen_side_w

@@ -568,8 +568,7 @@ impl TermTab {
                 self.term.grab_focus();
             }
             let label = if compact { "📡" } else { "📡 Envoi simultané" };
-            if ui
-                .selectable_label(self.broadcast, label)
+            if super::style::toggle(ui, self.broadcast, label)
                 .on_hover_text(
                     "Envoi simultané : ce que vous tapez dans un terminal marqué 📡 part aussi dans tous \
                      les autres terminaux marqués (Outils : tous à la fois).",

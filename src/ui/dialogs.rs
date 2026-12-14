@@ -15,6 +15,7 @@ use crate::serial::{self, BAUD_RATES, LineEnding, PortInfo};
 use crate::tunnel::{TunnelKind, TunnelSpec};
 
 use super::pane::Side;
+use super::style::{self, FIELD_W};
 use super::tab::SessionTab;
 
 pub struct ServerForm {
@@ -89,12 +90,12 @@ impl TunnelForm {
 fn tunnel_form(ui: &mut Ui, f: &mut TunnelForm) -> DialogResult {
     ui.heading(if f.is_new { "Nouveau tunnel SSH" } else { "Modifier le tunnel SSH" });
     ui.add_space(6.0);
-    egui::Grid::new("tunnel-form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+    style::form_grid("tunnel-form").show(ui, |ui| {
         ui.label("Nom");
-        ui.add(TextEdit::singleline(&mut f.spec.name).hint_text("ex. : base de données de prod").desired_width(320.0));
+        ui.add(TextEdit::singleline(&mut f.spec.name).hint_text("ex. : base de données de prod").desired_width(FIELD_W));
         ui.end_row();
 
-        ui.label("Type");
+        style::top_label(ui, "Type");
         ui.vertical(|ui| {
             for k in TunnelKind::ALL {
                 ui.radio_value(&mut f.spec.kind, k, k.label());
@@ -109,7 +110,7 @@ fn tunnel_form(ui: &mut Ui, f: &mut TunnelForm) -> DialogResult {
             .find(|(id, _)| *id == f.spec.server_id)
             .map(|(_, n)| n.clone())
             .unwrap_or_else(|| "— choisir —".into());
-        egui::ComboBox::from_id_salt("tunnel-server").selected_text(current).width(320.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("tunnel-server").selected_text(current).width(FIELD_W).show_ui(ui, |ui| {
             for (id, name) in &f.servers {
                 ui.selectable_value(&mut f.spec.server_id, *id, name);
             }
@@ -118,7 +119,7 @@ fn tunnel_form(ui: &mut Ui, f: &mut TunnelForm) -> DialogResult {
 
         ui.label(if f.spec.kind == TunnelKind::Remote { "Écoute sur le serveur" } else { "Écoute sur cette machine" });
         ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut f.spec.listen_host).desired_width(180.0));
+            ui.add(TextEdit::singleline(&mut f.spec.listen_host).desired_width(FIELD_W - 86.0));
             ui.label(":");
             ui.add(TextEdit::singleline(&mut f.listen_port).hint_text("port").desired_width(70.0))
                 .on_hover_text("0 : port libre choisi au démarrage");
@@ -132,7 +133,7 @@ fn tunnel_form(ui: &mut Ui, f: &mut TunnelForm) -> DialogResult {
                 "Destination (vue de cette machine)"
             });
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut f.spec.dest_host).desired_width(180.0));
+                ui.add(TextEdit::singleline(&mut f.spec.dest_host).desired_width(FIELD_W - 86.0));
                 ui.label(":");
                 ui.add(TextEdit::singleline(&mut f.dest_port).hint_text("port").desired_width(70.0));
             });
@@ -158,7 +159,7 @@ fn tunnel_form(ui: &mut Ui, f: &mut TunnelForm) -> DialogResult {
              sort du serveur vers la destination demandée."
         }
     };
-    ui.label(RichText::new(help).small().weak());
+    style::hint(ui, help);
     if f.spec.listens_publicly() {
         let warn = match f.spec.kind {
             TunnelKind::Remote => {
@@ -176,10 +177,9 @@ fn tunnel_form(ui: &mut Ui, f: &mut TunnelForm) -> DialogResult {
     if let Some(err) = &f.error {
         ui.colored_label(ui.visuals().error_fg_color, err);
     }
-    ui.add_space(8.0);
     let mut r = DialogResult::Keep;
-    ui.horizontal(|ui| {
-        let save = ui.button("Enregistrer").clicked();
+    style::dialog_buttons(ui, |ui| {
+        let save = style::primary(ui, true, "Enregistrer").clicked();
         let start = ui.button("Enregistrer et démarrer").clicked();
         if save || start {
             match f.validated() {
@@ -240,13 +240,13 @@ fn serial_form(ui: &mut Ui, f: &mut SerialForm) -> DialogResult {
     ui.heading(if f.is_new { "Nouvelle configuration série" } else { "Modifier la configuration série" });
     ui.add_space(8.0);
     let s = &mut f.profile.settings;
-    egui::Grid::new("serial-form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+    style::form_grid("serial-form").show(ui, |ui| {
         ui.label("Nom *");
-        ui.add(TextEdit::singleline(&mut f.profile.name).hint_text("ex. ESP32 atelier").desired_width(300.0));
+        ui.add(TextEdit::singleline(&mut f.profile.name).hint_text("ex. ESP32 atelier").desired_width(FIELD_W));
         ui.end_row();
 
         ui.label("Groupe");
-        ui.add(TextEdit::singleline(&mut f.profile.group).hint_text("facultatif").desired_width(300.0));
+        ui.add(TextEdit::singleline(&mut f.profile.group).hint_text("facultatif").desired_width(FIELD_W));
         ui.end_row();
 
         ui.label("Port *");
@@ -254,7 +254,7 @@ fn serial_form(ui: &mut Ui, f: &mut SerialForm) -> DialogResult {
             let shown = f.ports.iter().find(|p| p.path == s.port).map(|p| p.label.clone()).unwrap_or_else(|| s.port.clone());
             egui::ComboBox::from_id_salt("serial-form-port")
                 .selected_text(if shown.is_empty() { "— choisir —".to_string() } else { shown })
-                .width(250.0)
+                .width(FIELD_W - 28.0)
                 .show_ui(ui, |ui| {
                     if f.ports.is_empty() {
                         ui.weak("Aucun port détecté");
@@ -269,7 +269,7 @@ fn serial_form(ui: &mut Ui, f: &mut SerialForm) -> DialogResult {
         });
         ui.end_row();
         ui.label("");
-        ui.add(TextEdit::singleline(&mut s.port).hint_text(if cfg!(windows) { "COM3" } else { "/dev/ttyUSB0" }).desired_width(300.0))
+        ui.add(TextEdit::singleline(&mut s.port).hint_text(if cfg!(windows) { "COM3" } else { "/dev/ttyUSB0" }).desired_width(FIELD_W))
             .on_hover_text("Chemin du port : gardé même si l'appareil est débranché");
         ui.end_row();
 
@@ -284,9 +284,7 @@ fn serial_form(ui: &mut Ui, f: &mut SerialForm) -> DialogResult {
         });
         ui.end_row();
 
-        ui.label("Format");
-        ui.vertical(|ui| super::serial_tab::format_ui(ui, s));
-        ui.end_row();
+        super::serial_tab::format_rows(ui, s);
 
         ui.label("Touche Entrée");
         ui.horizontal(|ui| {
@@ -306,11 +304,10 @@ fn serial_form(ui: &mut Ui, f: &mut SerialForm) -> DialogResult {
     if let Some(err) = &f.error {
         ui.colored_label(ui.visuals().error_fg_color, err);
     }
-    ui.add_space(8.0);
     let mut r = DialogResult::Keep;
-    ui.horizontal(|ui| {
-        let save = ui.button("💾 Enregistrer").clicked();
-        let open = f.tab.is_none() && ui.button("🔌 Enregistrer et ouvrir").clicked();
+    style::dialog_buttons(ui, |ui| {
+        let save = style::primary(ui, true, "Enregistrer").clicked();
+        let open = f.tab.is_none() && ui.button("Enregistrer et ouvrir").clicked();
         if ui.button("Annuler").clicked() {
             r = DialogResult::Close;
         }
@@ -339,7 +336,7 @@ impl PrefsForm {
 /// Une section des préférences : titre et grille de réglages.
 fn prefs_section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     egui::CollapsingHeader::new(RichText::new(title).strong()).default_open(true).show(ui, |ui| {
-        egui::Grid::new(("prefs", title)).num_columns(2).spacing([12.0, 8.0]).show(ui, add);
+        style::form_grid(("prefs", title)).show(ui, add);
     });
 }
 
@@ -351,7 +348,7 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
     egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
         prefs_section(ui, "Interface", |ui| {
             ui.label("Thème");
-            egui::ComboBox::from_id_salt("prefs-ui-theme").selected_text(s.ui_theme.label()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("prefs-ui-theme").width(FIELD_W).selected_text(s.ui_theme.label()).show_ui(ui, |ui| {
                 for t in UiTheme::ALL {
                     ui.selectable_value(&mut s.ui_theme, t, t.label());
                 }
@@ -367,7 +364,7 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
             ui.checkbox(&mut s.sidebar_hover, "Repliée : s'affiche au survol de son bandeau d'icônes");
             ui.end_row();
             ui.label("Double-clic sur un serveur");
-            egui::ComboBox::from_id_salt("prefs-server-dblclick").selected_text(s.server_double_click.label()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("prefs-server-dblclick").width(FIELD_W).selected_text(s.server_double_click.label()).show_ui(ui, |ui| {
                 for o in crate::config::ServerOpen::ALL {
                     ui.selectable_value(&mut s.server_double_click, o, o.label());
                 }
@@ -376,7 +373,7 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
         });
         prefs_section(ui, "Terminal", |ui| {
             ui.label("Couleurs");
-            egui::ComboBox::from_id_salt("prefs-theme").selected_text(s.terminal_theme.label()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("prefs-theme").width(FIELD_W).selected_text(s.terminal_theme.label()).show_ui(ui, |ui| {
                 for t in TermTheme::ALL {
                     ui.selectable_value(&mut s.terminal_theme, t, t.label());
                 }
@@ -403,7 +400,7 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
             ui.checkbox(&mut s.show_hidden, "Afficher les fichiers commençant par un point");
             ui.end_row();
             ui.label("Si le fichier existe");
-            egui::ComboBox::from_id_salt("prefs-conflict").selected_text(s.conflict_policy.label()).width(260.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("prefs-conflict").selected_text(s.conflict_policy.label()).width(FIELD_W).show_ui(ui, |ui| {
                 for p in ConflictPolicy::ALL {
                     ui.selectable_value(&mut s.conflict_policy, p, p.label());
                 }
@@ -416,7 +413,7 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
             });
             ui.end_row();
             ui.label("Nouveaux serveurs");
-            egui::ComboBox::from_id_salt("prefs-files").selected_text(s.default_files.label()).width(260.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("prefs-files").selected_text(s.default_files.label()).width(FIELD_W).show_ui(ui, |ui| {
                 for f in FileProtocol::ALL {
                     ui.selectable_value(&mut s.default_files, f, f.label());
                 }
@@ -428,12 +425,12 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
             ui.add(
                 TextEdit::singleline(&mut s.editor)
                     .hint_text(format!("vide = application par défaut ({})", crate::sys::OPENER))
-                    .desired_width(300.0),
+                    .desired_width(FIELD_W),
             )
             .on_hover_text("Commande lancée avec le fichier en argument, par exemple : code -n, gedit, kate, subl");
             ui.end_row();
             ui.label("Dossier des journaux");
-            ui.add(TextEdit::singleline(&mut s.logs_dir).hint_text("~/oxyterm-logs").desired_width(300.0))
+            ui.add(TextEdit::singleline(&mut s.logs_dir).hint_text("~/oxyterm-logs").desired_width(FIELD_W))
                 .on_hover_text("Journaux des terminaux (⏺) et des ports série");
             ui.end_row();
         });
@@ -451,10 +448,9 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
             ui.end_row();
         });
     });
-    ui.add_space(8.0);
     let mut r = DialogResult::Keep;
-    ui.horizontal(|ui| {
-        if ui.button("Enregistrer").clicked() {
+    style::dialog_buttons(ui, |ui| {
+        if style::primary(ui, true, "Enregistrer").clicked() {
             let mut s = form.s.clone();
             s.terminal_font_size = s.terminal_font_size.round();
             s.editor = s.editor.trim().to_string();
@@ -561,7 +557,7 @@ fn portable_form(ui: &mut Ui, f: &mut PortableForm) -> DialogResult {
         f.refresh_preview();
     }
     if f.import && !f.candidates.is_empty() {
-        ui.label(RichText::new("Trouvés :").small().weak());
+        style::hint(ui, "Trouvés :");
         let mut chosen = None;
         for c in &f.candidates {
             if ui.selectable_label(f.path == c.display().to_string(), c.display().to_string()).clicked() {
@@ -590,12 +586,11 @@ fn portable_form(ui: &mut Ui, f: &mut PortableForm) -> DialogResult {
     if let Some(err) = &f.error {
         ui.colored_label(ui.visuals().error_fg_color, err);
     }
-    ui.add_space(8.0);
     let mut r = DialogResult::Keep;
-    ui.horizontal(|ui| {
-        let label = if f.import { "📥 Importer" } else { "💾 Exporter" };
+    style::dialog_buttons(ui, |ui| {
+        let label = if f.import { "Importer" } else { "Exporter" };
         let ready = f.parts.any() && !f.path.trim().is_empty() && (!f.import || matches!(f.preview, Some(Ok(_))));
-        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+        if style::primary(ui, ready, label).clicked() {
             let path = crate::config::expand_tilde(f.path.trim());
             let same = |a: &std::path::Path, b: &std::path::Path| {
                 a == b || a.canonicalize().ok().is_some_and(|a| b.canonicalize().ok().is_some_and(|b| a == b))
@@ -660,10 +655,9 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 ui.heading("Supprimer le serveur");
                 ui.add_space(6.0);
                 ui.label(format!("Supprimer « {name} » de la liste ? Aucun fichier n'est touché."));
-                ui.add_space(10.0);
                 let mut r = DialogResult::Keep;
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("🗑 Supprimer").color(ui.visuals().error_fg_color)).clicked() {
+                style::dialog_buttons(ui, |ui| {
+                    if style::danger(ui, "Supprimer").clicked() {
                         r = DialogResult::DeleteServer(*id);
                     }
                     if ui.button("Annuler").clicked() {
@@ -683,10 +677,9 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 if let (Err(msg), false) = (check, name.is_empty()) {
                     ui.colored_label(ui.visuals().error_fg_color, msg);
                 }
-                ui.add_space(8.0);
                 let mut r = DialogResult::Keep;
-                ui.horizontal(|ui| {
-                    let ok = ui.add_enabled(check.is_ok(), egui::Button::new("Créer")).clicked();
+                style::dialog_buttons(ui, |ui| {
+                    let ok = style::primary(ui, check.is_ok(), "Créer").clicked();
                     if (ok || enter_pressed(&resp, ui)) && check.is_ok() {
                         r = DialogResult::Mkdir { tab: *tab, side: *side, path: PathBuf::from(name.trim()) };
                     }
@@ -708,10 +701,9 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 if let Err(msg) = check {
                     ui.colored_label(ui.visuals().error_fg_color, msg);
                 }
-                ui.add_space(8.0);
                 let mut r = DialogResult::Keep;
-                ui.horizontal(|ui| {
-                    let ok = ui.add_enabled(check.is_ok(), egui::Button::new("Renommer")).clicked();
+                style::dialog_buttons(ui, |ui| {
+                    let ok = style::primary(ui, check.is_ok(), "Renommer").clicked();
                     if (ok || enter_pressed(&resp, ui)) && check.is_ok() {
                         let to = from.with_file_name(name.trim());
                         r = if to == *from {
@@ -738,14 +730,11 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                         ui.label(format!("{} {}", if e.is_dir { "📁" } else { "📄" }, e.path.display()));
                     }
                 });
-                ui.add_space(10.0);
                 let mut r = DialogResult::Keep;
                 // Entrée confirme, Échap annule (fermeture de la fenêtre).
                 let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-                ui.horizontal(|ui| {
-                    let confirm = ui
-                        .button(RichText::new("🗑 Supprimer (Entrée)").color(ui.visuals().error_fg_color))
-                        .on_hover_text("Entrée : supprimer · Échap : annuler");
+                style::dialog_buttons(ui, |ui| {
+                    let confirm = style::danger(ui, "Supprimer (Entrée)").on_hover_text("Entrée : supprimer · Échap : annuler");
                     if confirm.clicked() || enter {
                         r = DialogResult::Delete {
                             tab: *tab,
@@ -764,10 +753,9 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 ui.heading("Quitter Oxyterm ?");
                 ui.add_space(6.0);
                 ui.label(format!("{transfers} transfert(s) en cours ou en attente seront interrompus."));
-                ui.add_space(10.0);
                 let mut r = DialogResult::Keep;
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Quitter").color(ui.visuals().error_fg_color)).clicked() {
+                style::dialog_buttons(ui, |ui| {
+                    if style::danger(ui, "Quitter").clicked() {
                         r = DialogResult::Quit;
                     }
                     if ui.button("Continuer les transferts").clicked() {
@@ -783,10 +771,9 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 ui.heading("Supprimer la configuration série");
                 ui.add_space(6.0);
                 ui.label(format!("Supprimer « {name} » de la liste ? Les onglets ouverts restent ouverts."));
-                ui.add_space(10.0);
                 let mut r = DialogResult::Keep;
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("🗑 Supprimer").color(ui.visuals().error_fg_color)).clicked() {
+                style::dialog_buttons(ui, |ui| {
+                    if style::danger(ui, "Supprimer").clicked() {
                         r = DialogResult::DeleteSerial(*id);
                     }
                     if ui.button("Annuler").clicked() {
@@ -799,10 +786,9 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                 ui.heading("Supprimer le tunnel");
                 ui.add_space(6.0);
                 ui.label(format!("Supprimer « {name} » ? S'il est actif, il est arrêté."));
-                ui.add_space(10.0);
                 let mut r = DialogResult::Keep;
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("🗑 Supprimer").color(ui.visuals().error_fg_color)).clicked() {
+                style::dialog_buttons(ui, |ui| {
+                    if style::danger(ui, "Supprimer").clicked() {
                         r = DialogResult::DeleteTunnel(*id);
                     }
                     if ui.button("Annuler").clicked() {
@@ -824,11 +810,12 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
                     ui.label("Configuration :");
                     ui.monospace(config.display().to_string());
                 });
-                ui.add_space(8.0);
                 let mut r = DialogResult::Keep;
-                if ui.button("Fermer").clicked() {
-                    r = DialogResult::Close;
-                }
+                style::dialog_buttons(ui, |ui| {
+                    if ui.button("Fermer").clicked() {
+                        r = DialogResult::Close;
+                    }
+                });
                 r
             }
         }
@@ -842,11 +829,7 @@ pub fn show_dialog(ctx: &egui::Context, dialog: &mut Dialog) -> DialogResult {
 /// Commandes enregistrées : nom, texte, exécution ; ajout et suppression.
 fn snippets_form(ui: &mut Ui, list: &mut Vec<Snippet>) -> DialogResult {
     ui.heading("Commandes enregistrées");
-    ui.label(
-        RichText::new("Envoyées d'un clic depuis le menu ⚡ des terminaux. Plusieurs lignes : une commande par ligne.")
-            .small()
-            .weak(),
-    );
+    style::hint(ui, "Envoyées d'un clic depuis le menu ⚡ des terminaux. Plusieurs lignes : une commande par ligne.");
     ui.add_space(6.0);
     let mut remove = None;
     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
@@ -876,10 +859,9 @@ fn snippets_form(ui: &mut Ui, list: &mut Vec<Snippet>) -> DialogResult {
     if ui.button("➕ Nouvelle commande").clicked() {
         list.push(Snippet { name: String::new(), command: String::new(), run: true });
     }
-    ui.add_space(8.0);
     let mut r = DialogResult::Keep;
-    ui.horizontal(|ui| {
-        if ui.button("💾 Enregistrer").clicked() {
+    style::dialog_buttons(ui, |ui| {
+        if style::primary(ui, true, "Enregistrer").clicked() {
             let kept: Vec<Snippet> = list
                 .iter()
                 .filter(|s| !s.command.trim().is_empty())
@@ -904,17 +886,17 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
     ui.heading(if form.is_new { "Nouveau serveur" } else { "Modifier le serveur" });
     ui.add_space(8.0);
     let p = &mut form.profile;
-    egui::Grid::new("server-form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+    style::form_grid("server-form").show(ui, |ui| {
         ui.label("Nom");
-        ui.add(TextEdit::singleline(&mut p.name).hint_text("ex. Production web").desired_width(300.0));
+        ui.add(TextEdit::singleline(&mut p.name).hint_text("ex. Production web").desired_width(FIELD_W));
         ui.end_row();
 
         ui.label("Groupe");
-        ui.add(TextEdit::singleline(&mut p.group).hint_text("facultatif").desired_width(300.0));
+        ui.add(TextEdit::singleline(&mut p.group).hint_text("facultatif").desired_width(FIELD_W));
         ui.end_row();
 
         ui.label("Hôte *");
-        ui.add(TextEdit::singleline(&mut p.host).hint_text("nom ou adresse IP").desired_width(300.0));
+        ui.add(TextEdit::singleline(&mut p.host).hint_text("nom ou adresse IP").desired_width(FIELD_W));
         ui.end_row();
 
         ui.label("Port");
@@ -922,13 +904,13 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
         ui.end_row();
 
         ui.label("Utilisateur");
-        ui.add(TextEdit::singleline(&mut p.username).hint_text(local_username()).desired_width(300.0));
+        ui.add(TextEdit::singleline(&mut p.username).hint_text(local_username()).desired_width(FIELD_W));
         ui.end_row();
 
         ui.label("Authentification");
         egui::ComboBox::from_id_salt("auth-method")
             .selected_text(p.auth.label())
-            .width(300.0)
+            .width(FIELD_W)
             .show_ui(ui, |ui| {
                 for m in AuthMethod::ALL {
                     ui.selectable_value(&mut p.auth, m, m.label());
@@ -938,7 +920,7 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
 
         if matches!(p.auth, AuthMethod::Key | AuthMethod::Auto) {
             ui.label(if p.auth == AuthMethod::Key { "Clé privée *" } else { "Clé privée" });
-            ui.add(TextEdit::singleline(&mut form.key).hint_text("~/.ssh/id_ed25519").desired_width(300.0));
+            ui.add(TextEdit::singleline(&mut form.key).hint_text("~/.ssh/id_ed25519").desired_width(FIELD_W));
             ui.end_row();
         }
 
@@ -949,7 +931,7 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
         };
         egui::ComboBox::from_id_salt("jump-host")
             .selected_text(jump_name(p.jump))
-            .width(300.0)
+            .width(FIELD_W)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut p.jump, None, jump_name(None));
                 for (id, name) in &form.jumps {
@@ -963,7 +945,7 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
         ui.label("Explorateur de fichiers");
         egui::ComboBox::from_id_salt("server-files")
             .selected_text(p.files.label())
-            .width(300.0)
+            .width(FIELD_W)
             .show_ui(ui, |ui| {
                 for f in FileProtocol::ALL {
                     ui.selectable_value(&mut p.files, f, f.label());
@@ -988,27 +970,26 @@ fn server_form(ui: &mut Ui, form: &mut ServerForm) -> DialogResult {
         ui.end_row();
 
         ui.label("Dossier distant");
-        ui.add(TextEdit::singleline(&mut p.remote_dir).hint_text("dossier personnel").desired_width(300.0));
+        ui.add(TextEdit::singleline(&mut p.remote_dir).hint_text("dossier personnel").desired_width(FIELD_W));
         ui.end_row();
 
         ui.label("Dossier local");
-        ui.add(TextEdit::singleline(&mut p.local_dir).hint_text("dossier personnel").desired_width(300.0));
+        ui.add(TextEdit::singleline(&mut p.local_dir).hint_text("dossier personnel").desired_width(FIELD_W));
         ui.end_row();
     });
     ui.add_space(4.0);
-    ui.label(
-        RichText::new("Les mots de passe ne sont jamais écrits dans la configuration. Pour ne plus les taper, cochez « Mémoriser » à la connexion : ils vont dans le trousseau du système.")
-            .small()
-            .weak(),
+    style::hint(
+        ui,
+        "Les mots de passe ne sont jamais écrits dans la configuration. Pour ne plus les taper, cochez « Mémoriser » \
+         à la connexion : ils vont dans le trousseau du système.",
     );
     if let Some(err) = &form.error {
         ui.colored_label(ui.visuals().error_fg_color, err);
     }
-    ui.add_space(8.0);
     let mut r = DialogResult::Keep;
-    ui.horizontal(|ui| {
-        let save = ui.button("💾 Enregistrer").clicked();
-        let save_connect = ui.button("🔌 Enregistrer et se connecter").clicked();
+    style::dialog_buttons(ui, |ui| {
+        let save = style::primary(ui, true, "Enregistrer").clicked();
+        let save_connect = ui.button("Enregistrer et se connecter").clicked();
         if ui.button("Annuler").clicked() {
             r = DialogResult::Close;
         }
@@ -1097,10 +1078,9 @@ fn chmod_form(ui: &mut Ui, tab: u64, side: Side, path: &std::path::Path, mode: &
         }
         ui.monospace(fsentry::format_mode(Some(*mode & 0o7777), false, false)[1..].to_string());
     });
-    ui.add_space(8.0);
     let mut r = DialogResult::Keep;
-    ui.horizontal(|ui| {
-        if ui.button("Appliquer").clicked() {
+    style::dialog_buttons(ui, |ui| {
+        if style::primary(ui, true, "Appliquer").clicked() {
             r = DialogResult::Chmod { tab, side, path: path.to_path_buf(), mode: *mode & 0o7777 };
         }
         if ui.button("Annuler").clicked() {
@@ -1168,10 +1148,9 @@ pub fn prompt_modal(
                 if *can_remember {
                     remember_checkbox(ui, &mut remember);
                 }
-                ui.add_space(8.0);
                 let mut r = None;
-                ui.horizontal(|ui| {
-                    if ui.button("Valider").clicked() || enter_pressed(&resp, ui) {
+                style::dialog_buttons(ui, |ui| {
+                    if style::primary(ui, true, "Valider").clicked() || enter_pressed(&resp, ui) {
                         r = Some(reply_text(vec![std::mem::take(&mut inputs[0])], remember));
                     }
                     if ui.button("Annuler").clicked() {
@@ -1200,10 +1179,9 @@ pub fn prompt_modal(
                 if *can_remember {
                     remember_checkbox(ui, &mut remember);
                 }
-                ui.add_space(8.0);
                 let mut r = None;
-                ui.horizontal(|ui| {
-                    if ui.button("Valider").clicked() || submit {
+                style::dialog_buttons(ui, |ui| {
+                    if style::primary(ui, true, "Valider").clicked() || submit {
                         r = Some(reply_text(std::mem::take(inputs), remember));
                     }
                     if ui.button("Annuler").clicked() {
@@ -1236,16 +1214,10 @@ pub fn prompt_modal(
                     ui.end_row();
                 });
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Vérifiez cette empreinte auprès de l'administrateur du serveur avant d'accepter.")
-                        .small()
-                        .weak(),
-                );
-                ui.add_space(8.0);
+                style::hint(ui, "Vérifiez cette empreinte auprès de l'administrateur du serveur avant d'accepter.");
                 let mut r = None;
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("✔ Accepter et enregistrer")
+                style::dialog_buttons(ui, |ui| {
+                    if style::primary(ui, true, "Accepter et enregistrer")
                         .on_hover_text(format!("Ajoute la clé à {}", info.known_hosts.display()))
                         .clicked()
                     {
@@ -1291,7 +1263,8 @@ pub fn prompt_modal(
                     }
                     ui.end_row();
                 });
-                ui.add_space(8.0);
+                ui.add_space(4.0);
+                ui.separator();
                 let mut r = None;
                 ui.horizontal_wrapped(|ui| {
                     for (label, choice) in [

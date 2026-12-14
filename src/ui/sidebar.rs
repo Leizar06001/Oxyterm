@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, Align, Layout, RichText, TextEdit, Ui};
+use eframe::egui::{self, Align, Id, Layout, RichText, TextEdit, Ui};
 
 use crate::config::{SerialProfile, ServerProfile};
 use crate::fsentry;
@@ -12,7 +12,7 @@ use crate::tunnel::TunnelStatus;
 use super::home::{Launch, port_color};
 use super::pane::Side;
 use super::tunnels::TunnelAction;
-use super::{OxyApp, ServerAction, SideTab, status_dot};
+use super::{HEADER_H, OxyApp, ServerAction, SideTab, badge_width, header_row, side_top_pad, status_dot, tab_badge};
 
 /// Champ de recherche suivi de boutons (à droite).
 fn search_row(ui: &mut Ui, filter: &mut String, buttons: impl FnOnce(&mut Ui)) {
@@ -41,10 +41,42 @@ enum SerialAction {
 impl OxyApp {
     pub(super) fn side_panel(&mut self, ui: &mut Ui) {
         let mut select = None;
-        ui.horizontal(|ui| {
-            // Boutons de droite d'abord : ils restent visibles dans une liste étroite.
+        // Même hauteur et même trait que la barre des onglets, à côté.
+        ui.add_space(side_top_pad(ui));
+        header_row(ui, Layout::left_to_right(Align::Center), |ui| {
+            // Onglets de la liste, pareils à ceux de la barre des onglets. Quand
+            // la liste se rétrécit, ils perdent d'abord leurs icônes, puis leurs
+            // noms (gardés dans l'infobulle), seulement s'ils ne tiennent plus à
+            // côté des boutons de droite.
+            let big = egui::vec2(30.0, HEADER_H);
+            let n = self.tunnels.running_count();
+            let count = if n > 0 { format!(" ({n})") } else { String::new() };
+            let tabs = [
+                (SideTab::Ssh, "🖧", "SSH", String::new(), "Serveurs SSH : fichiers (SFTP ou SCP) et terminal"),
+                (SideTab::Serial, "🔌", "Série", String::new(), "Ports série : configurations enregistrées et ports détectés"),
+                (SideTab::Tunnels, "🔀", "Tunnels", count, "Tunnels SSH : redirections de ports et proxy SOCKS"),
+            ];
+            let gap = ui.spacing().item_spacing.x;
+            let room = ui.available_width() - 2.0 * (big.x + gap);
+            let fits = |labels: &[String]| labels.iter().map(|l| badge_width(ui, l) + gap).sum::<f32>() <= room;
+            let full: Vec<String> = tabs.iter().map(|(_, icon, name, n, _)| format!("{icon} {name}{n}")).collect();
+            let names: Vec<String> = tabs.iter().map(|(_, _, name, n, _)| format!("{name}{n}")).collect();
+            let icons_only = !fits(&full) && !fits(&names);
+            let labels = if fits(&full) {
+                full
+            } else if !icons_only {
+                names
+            } else {
+                tabs.iter().map(|(_, icon, _, n, _)| format!("{icon}{n}")).collect()
+            };
+            for (i, ((tab, _, name, n, tip), label)) in tabs.iter().zip(&labels).enumerate() {
+                let tip = if icons_only { format!("{name}{n}\n{tip}") } else { tip.to_string() };
+                let (resp, _) = tab_badge(ui, Id::new(("side-tab", i)), self.side_tab == *tab, None, None, label, &tip, None);
+                if resp.clicked() {
+                    select = Some(*tab);
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let big = egui::vec2(30.0, 26.0);
                 if ui
                     .add(egui::Button::new(RichText::new("«").size(18.0)).min_size(big))
                     .on_hover_text("Replier la liste (Affichage > Liste de gauche)")
@@ -67,24 +99,6 @@ impl OxyApp {
                     }
                     self.save_config();
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    // Liste étroite : les icônes seules (nom dans l'infobulle), pour
-                    // ne pas passer sous les boutons de droite.
-                    let narrow = ui.available_width() < 205.0;
-                    let n = self.tunnels.running_count();
-                    let count = if n > 0 { format!(" ({n})") } else { String::new() };
-                    let label = |icon: &str, text: &str| if narrow { format!("{icon}{count}") } else { format!("{icon} {text}") };
-                    let tunnels = if narrow { format!("🔀{count}") } else { format!("🔀 Tunnels{count}") };
-                    for (tab, label, tip) in [
-                        (SideTab::Ssh, label("🖧", "SSH").replace(&count, ""), "Serveurs SSH : fichiers (SFTP ou SCP) et terminal"),
-                        (SideTab::Serial, label("🔌", "Série").replace(&count, ""), "Ports série : configurations enregistrées et ports détectés"),
-                        (SideTab::Tunnels, tunnels, "Tunnels SSH : redirections de ports et proxy SOCKS"),
-                    ] {
-                        if ui.selectable_label(self.side_tab == tab, label).on_hover_text(tip).clicked() {
-                            select = Some(tab);
-                        }
-                    }
-                });
             });
         });
         if let Some(tab) = select {
@@ -107,9 +121,11 @@ impl OxyApp {
     pub(super) fn sidebar_strip(&mut self, ui: &mut Ui) {
         let mut select = None;
         ui.vertical_centered(|ui| {
-            ui.add_space(2.0);
+            // « » » à hauteur des onglets.
+            ui.add_space(side_top_pad(ui));
             let big = egui::vec2(30.0, 28.0);
-            if ui.add(egui::Button::new(egui::RichText::new("»").size(18.0)).min_size(big)).on_hover_text("Déplier la liste de gauche").clicked() {
+            let unfold = egui::Button::new(egui::RichText::new("»").size(18.0)).min_size(egui::vec2(30.0, HEADER_H));
+            if ui.add(unfold).on_hover_text("Déplier la liste de gauche").clicked() {
                 select = Some(self.side_tab);
             }
             ui.add_space(6.0);

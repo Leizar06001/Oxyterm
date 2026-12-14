@@ -17,6 +17,7 @@ use crate::session::Notify;
 use crate::ssh::{AuthCache, ConnectParams};
 
 use super::dialogs::DialogResult;
+use super::style::FIELD_W;
 
 /// Clé choisie dans le formulaire.
 #[derive(Clone, Debug)]
@@ -112,30 +113,30 @@ pub fn key_form(ui: &mut Ui, f: &mut KeyForm) -> DialogResult {
         ui.add_space(4.0);
     }
     if f.create {
-        egui::Grid::new("key-form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        super::style::form_grid("key-form").show(ui, |ui| {
             ui.label("Dossier");
-            ui.monospace(f.dir.display().to_string());
+            // Chemin long : coupé à la largeur du champ, en entier dans l'infobulle.
+            let dir = f.dir.display().to_string();
+            ui.add_sized([FIELD_W, ui.spacing().interact_size.y], egui::Label::new(RichText::new(&dir).monospace()).truncate())
+                .on_hover_text(dir);
             ui.end_row();
             ui.label("Nom du fichier");
-            ui.add(TextEdit::singleline(&mut f.name).desired_width(260.0));
+            ui.add(TextEdit::singleline(&mut f.name).desired_width(FIELD_W));
             ui.end_row();
             ui.label("Commentaire");
-            ui.add(TextEdit::singleline(&mut f.comment).desired_width(260.0));
+            ui.add(TextEdit::singleline(&mut f.comment).desired_width(FIELD_W));
             ui.end_row();
             ui.label("Phrase de passe");
-            ui.add(TextEdit::singleline(&mut f.passphrase).password(true).hint_text("facultative").desired_width(260.0));
+            ui.add(TextEdit::singleline(&mut f.passphrase).password(true).hint_text("facultative").desired_width(FIELD_W));
             ui.end_row();
             ui.label("Confirmation");
-            ui.add(TextEdit::singleline(&mut f.confirm).password(true).desired_width(260.0));
+            ui.add(TextEdit::singleline(&mut f.confirm).password(true).desired_width(FIELD_W));
             ui.end_row();
         });
-        ui.label(
-            RichText::new(
-                "Type Ed25519 (le plus répandu aujourd'hui). Sans phrase de passe, quiconque copie le fichier peut \
-                 se connecter ; avec, elle est demandée à l'usage (« Mémoriser » la garde dans le trousseau).",
-            )
-            .small()
-            .weak(),
+        super::style::hint(
+            ui,
+            "Type Ed25519 (le plus répandu aujourd'hui). Sans phrase de passe, quiconque copie le fichier peut \
+             se connecter ; avec, elle est demandée à l'usage (« Mémoriser » la garde dans le trousseau).",
         );
     } else {
         for k in &f.existing {
@@ -148,15 +149,14 @@ pub fn key_form(ui: &mut Ui, f: &mut KeyForm) -> DialogResult {
     if let Some(err) = &f.error {
         ui.colored_label(ui.visuals().error_fg_color, err);
     }
-    ui.add_space(8.0);
     let mut r = DialogResult::Keep;
-    ui.horizontal(|ui| {
+    super::style::dialog_buttons(ui, |ui| {
         let label = match (&f.server, f.create) {
-            (Some(_), true) => "🔑 Créer et installer",
-            (Some(_), false) => "🔑 Installer",
-            (None, _) => "🔑 Créer",
+            (Some(_), true) => "Créer et installer",
+            (Some(_), false) => "Installer",
+            (None, _) => "Créer",
         };
-        if ui.button(label).clicked() {
+        if super::style::primary(ui, true, label).clicked() {
             match f.validated() {
                 Ok(key) => r = DialogResult::Key { server: f.server.as_ref().map(|s| s.0), key },
                 Err(e) => f.error = Some(e),

@@ -13,6 +13,7 @@ mod split;
 mod screenshot;
 mod serial_tab;
 mod sidebar;
+mod style;
 mod tab;
 mod term_group;
 mod term_tab;
@@ -1157,7 +1158,7 @@ impl OxyApp {
                         self.tabs[idx].transfers.clear_finished();
                     }
                     let mut policy = self.config.settings.conflict_policy;
-                    let width = (ui.available_width() - if compact { 8.0 } else { 150.0 }).clamp(90.0, 230.0);
+                    let width = (ui.available_width() - if compact { 8.0 } else { 150.0 }).clamp(90.0, 170.0);
                     egui::ComboBox::from_id_salt("conflict-policy")
                         .selected_text(policy.label())
                         .width(width)
@@ -1649,8 +1650,7 @@ impl OxyApp {
                 tab.swap_panes();
             }
             let comparing = tab.compare.is_some();
-            if ui
-                .selectable_label(comparing, "⚖ Comparer")
+            if style::toggle(ui, comparing, "⚖ Comparer")
                 .on_hover_text("Compare les dossiers des deux volets (sous-dossiers compris) et copie les différences")
                 .clicked()
             {
@@ -1664,8 +1664,7 @@ impl OxyApp {
                 }
             }
             let label = if tab.term.as_ref().is_some_and(|t| t.is_running()) { "🖥 Terminal •" } else { "🖥 Terminal" };
-            let resp = ui
-                .selectable_label(tab.term_visible, label)
+            let resp = style::toggle(ui, tab.term_visible, label)
                 .on_hover_text("Terminal sur le serveur du volet actif, à côté des fichiers (le mot de passe n'est pas redemandé)");
             if resp.clicked() {
                 error = tab.toggle_terminal().err();
@@ -1676,7 +1675,7 @@ impl OxyApp {
                 } else {
                     "Masquer le volet de cet ordinateur : plus de place pour le terminal et les fichiers du serveur"
                 };
-                if ui.selectable_label(!tab.hide_local, "💻 Volet local").on_hover_text(tip).clicked() {
+                if style::toggle(ui, !tab.hide_local, "💻 Volet local").on_hover_text(tip).clicked() {
                     tab.hide_local = !tab.hide_local;
                 }
             }
@@ -2503,7 +2502,9 @@ impl eframe::App for OxyApp {
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
-            self.tab_bar(ui);
+            // Rangée en haut : les badges (24 points) ne sont pas centrés sur la
+            // ligne de 18 points de leur `horizontal`, ce qui les décalerait.
+            header_row(ui, Layout::left_to_right(Align::Min), |ui| self.tab_bar(ui));
             ui.separator();
             let console = self.active_console.filter(|i| *i < self.consoles.len());
             match self.active {
@@ -2580,6 +2581,15 @@ fn switch_menu_on_hover(ui: &Ui, buttons: &[egui::Response]) {
 /// Onglet en forme de badge : pastille d'état, titre et croix de fermeture
 /// ensemble. Renvoie la réponse du titre (clic, clic du milieu, menu) et si
 /// la croix a été cliquée.
+/// Largeur d'un badge d'onglet sans croix ni pastille (voir `tab_badge`).
+fn badge_width(ui: &Ui, title: &str) -> f32 {
+    let text = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+    text.size().x + 2.0 * BADGE_MARGIN_X
+}
+
+/// Marge horizontale d'un badge d'onglet.
+const BADGE_MARGIN_X: f32 = 8.0;
+
 /// Onglet de la barre : `kind` est la couleur de son type (fond plein s'il est
 /// affiché, teinte pâle sinon), `color` celle de la pastille d'état.
 #[allow(clippy::too_many_arguments)]
@@ -2609,7 +2619,12 @@ fn tab_badge(
     let frame = egui::Frame::new()
         .fill(fill)
         .corner_radius(6)
-        .inner_margin(egui::Margin { left: 8, right: if close_tip.is_some() { 3 } else { 8 }, top: 3, bottom: 3 })
+        .inner_margin(egui::Margin {
+            left: BADGE_MARGIN_X as i8,
+            right: if close_tip.is_some() { 3 } else { BADGE_MARGIN_X as i8 },
+            top: 3,
+            bottom: 3,
+        })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -2654,6 +2669,28 @@ fn log_view(ui: &mut Ui, log: &[LogLine]) {
             });
         }
     });
+}
+
+/// Hauteur de la barre des onglets et de la rangée du haut de la liste de
+/// gauche : leurs boutons et leurs traits de séparation sont alignés.
+const HEADER_H: f32 = 24.0;
+
+/// Rangée du haut (onglets, ou onglets de la liste de gauche), de hauteur fixe.
+fn header_row<R>(ui: &mut Ui, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = egui::vec2(ui.available_width(), HEADER_H);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_size(size);
+        add(ui)
+    })
+    .inner
+}
+
+/// Marge à ajouter en haut d'un panneau latéral pour que son contenu commence
+/// à la hauteur de celui de la zone centrale (egui : 2 points contre 8).
+fn side_top_pad(ui: &Ui) -> f32 {
+    let central = egui::Frame::central_panel(ui.style()).inner_margin.top;
+    let side = egui::Frame::side_top_panel(ui.style()).inner_margin.top;
+    f32::from(central - side).max(0.0)
 }
 
 fn status_dot(ui: &mut Ui, color: Color32) -> egui::Response {
@@ -2710,10 +2747,12 @@ fn pane_column(
         None => Some(local_bookmarks),
         Some(r) => servers.iter().find(|p| p.id == r.profile.id && p.id != 0).map(|p| p.bookmarks.as_slice()),
     };
-    let opts = PaneOpts { tab: tab_id, enabled, can_transfer, verb, transfer_tip: &tip, show_hidden, active, bookmarks, arrow };
+    let remote = slot.remote.as_ref();
+    let waiting = remote.filter(|r| r.state == ConnState::Connecting).map(|r| r.status.as_str());
+    let opts =
+        PaneOpts { tab: tab_id, enabled, can_transfer, verb, transfer_tip: &tip, show_hidden, active, bookmarks, arrow, waiting };
     let mut out = PaneOutput::default();
     let (location, reconnect) = (&mut out.location, &mut out.reconnect);
-    let remote = slot.remote.as_ref();
     out.actions = pane::show_pane(ui, &mut slot.view, &opts, |ui| {
         if handle {
             let item = if side == Side::Left { layout::Item::Left } else { layout::Item::Right };
@@ -2794,9 +2833,8 @@ fn location_header(
 
     if let Some(r) = remote {
         match &r.state {
-            ConnState::Connecting => {
-                ui.spinner().on_hover_text(&r.status);
-            }
+            // Attente montrée par le volet lui-même (roue et message).
+            ConnState::Connecting => {}
             // Le détail de l'erreur est affiché dans le volet.
             ConnState::Disconnected(_) => {
                 let text = if compact { "⚠" } else { "Déconnecté" };

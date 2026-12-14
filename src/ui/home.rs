@@ -123,17 +123,28 @@ pub fn new_session_menu(ui: &mut Ui, config: &Config, ports: &[PortInfo], out: &
 }
 
 /// Carte cliquable de la page d'accueil.
-fn card(ui: &mut Ui, icon: &str, title: &str, sub: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(178.0, 92.0), Sense::click());
+/// Écart entre les cartes, et entre les colonnes sous elles.
+const CARD_GAP: f32 = 10.0;
+/// Largeur minimale d'une carte.
+const CARD_MIN_W: f32 = 170.0;
+
+/// Largeur des cartes pour que chaque rangée (4 au plus) remplisse `width`.
+fn card_width(width: f32) -> f32 {
+    let per_row = ((width + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor().clamp(1.0, 4.0);
+    ((width - (per_row - 1.0) * CARD_GAP) / per_row).floor()
+}
+
+fn card(ui: &mut Ui, w: f32, icon: &str, title: &str, sub: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 92.0), Sense::click());
     let v = ui.style().interact(&resp);
     let painter = ui.painter();
     painter.rect(rect, 8.0, v.weak_bg_fill, v.bg_stroke, egui::StrokeKind::Inside);
     let text = ui.visuals().strong_text_color();
-    let weak = ui.visuals().weak_text_color();
+    let sub_color = ui.visuals().text_color();
     let at = |dy: f32| rect.left_top() + vec2(14.0, dy);
     painter.text(at(10.0), Align2::LEFT_TOP, icon, FontId::proportional(24.0), text);
     painter.text(at(44.0), Align2::LEFT_TOP, title, FontId::proportional(15.0), text);
-    painter.text(at(66.0), Align2::LEFT_TOP, sub, FontId::proportional(12.0), weak);
+    painter.text(at(66.0), Align2::LEFT_TOP, sub, FontId::proportional(12.0), sub_color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -260,35 +271,43 @@ impl OxyApp {
                     });
                     ui.add_space(14.0);
 
-                    ui.columns(2, |cols| {
-                        cols[0].label(RichText::new("Récents").strong().size(16.0));
-                        let entries: Vec<(String, Launch)> =
-                            self.config.recent.iter().filter_map(|r| self.recent_entry(r)).collect();
-                        if entries.is_empty() {
-                            cols[0].weak("Les sessions ouvertes apparaîtront ici.");
-                        }
-                        for (label, l) in entries {
-                            if cols[0].link(label).clicked() {
-                                launch = Some(l);
+                    // Deux colonnes : la seconde commence au droit d'une carte.
+                    let col_w = (width - CARD_GAP) / 2.0;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = CARD_GAP;
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            ui.label(RichText::new("Récents").strong().size(16.0));
+                            let entries: Vec<(String, Launch)> =
+                                self.config.recent.iter().filter_map(|r| self.recent_entry(r)).collect();
+                            if entries.is_empty() {
+                                ui.weak("Les sessions ouvertes apparaîtront ici.");
                             }
-                        }
-
-                        cols[1].label(RichText::new("Configurer").strong().size(16.0));
-                        for (label, l) in [
-                            ("➕ Nouveau serveur SSH…", Launch::NewServer),
-                            ("📥 Importer ~/.ssh/config", Launch::Import),
-                            ("➕ Nouvelle configuration série…", Launch::NewSerial(None)),
-                            ("➕ Nouveau tunnel SSH…", Launch::NewTunnel),
-                            ("⚙ Préférences…", Launch::Preferences),
-                        ] {
-                            if cols[1].link(label).clicked() {
-                                launch = Some(l);
+                            for (label, l) in entries {
+                                if ui.link(label).clicked() {
+                                    launch = Some(l);
+                                }
                             }
-                        }
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            ui.label(RichText::new("Configurer").strong().size(16.0));
+                            for (label, l) in [
+                                ("➕ Nouveau serveur SSH…", Launch::NewServer),
+                                ("📥 Importer ~/.ssh/config", Launch::Import),
+                                ("➕ Nouvelle configuration série…", Launch::NewSerial(None)),
+                                ("➕ Nouveau tunnel SSH…", Launch::NewTunnel),
+                                ("⚙ Préférences…", Launch::Preferences),
+                            ] {
+                                if ui.link(label).clicked() {
+                                    launch = Some(l);
+                                }
+                            }
+                        });
                     });
                     ui.add_space(14.0);
 
-                    egui::CollapsingHeader::new(RichText::new("💡 Astuces").strong()).default_open(false).show(ui, |ui| {
+                    egui::CollapsingHeader::new(RichText::new("💡 Astuces").strong().size(16.0)).default_open(false).show(ui, |ui| {
                         for tip in TIPS {
                             ui.label(RichText::new(format!("• {tip}")).weak());
                         }
@@ -304,26 +323,27 @@ impl OxyApp {
 
     /// Une carte par type de session ; un clic ouvre le choix du serveur ou du port.
     fn launch_cards(&mut self, ui: &mut Ui, launch: &mut Option<Launch>) {
+        let w = card_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
             let servers = &self.config.servers;
-            let resp = card(ui, "📁", "Fichiers", "Parcourir, transférer");
+            let resp = card(ui, w, "📁", "Fichiers", "Parcourir, transférer");
             egui::Popup::menu(&resp).show(|ui| server_choices(ui, servers, Launch::Files, launch));
-            let resp = card(ui, "⊞", "Fichiers + terminal", "Les deux côte à côte");
+            let resp = card(ui, w, "⊞", "Fichiers + terminal", "Les deux côte à côte");
             egui::Popup::menu(&resp).show(|ui| server_choices(ui, servers, Launch::FilesTerminal, launch));
-            let resp = card(ui, "🖥", "Terminal SSH", "Shell sur un serveur");
+            let resp = card(ui, w, "🖥", "Terminal SSH", "Shell sur un serveur");
             egui::Popup::menu(&resp).show(|ui| server_choices(ui, servers, Launch::Terminal, launch));
-            if crate::shell::LOCAL_AVAILABLE && card(ui, "💻", "Terminal local", "Shell de cet ordinateur").clicked() {
+            if crate::shell::LOCAL_AVAILABLE && card(ui, w, "💻", "Terminal local", "Shell de cet ordinateur").clicked() {
                 *launch = Some(Launch::Local);
             }
-            let resp = card(ui, "🔌", "Port série", "Arduino, ESP32, routeur…");
+            let resp = card(ui, w, "🔌", "Port série", "Arduino, ESP32, routeur…");
             if resp.clicked() {
                 self.ports = crate::serial::list_ports();
             }
             egui::Popup::menu(&resp).show(|ui| serial_choices(ui, &self.config.serial_profiles, &self.ports, launch));
             let n = self.tunnels.running_count();
             let sub = if n > 0 { format!("{n} actif(s)") } else { "Redirections de ports".into() };
-            if card(ui, "🔀", "Tunnels SSH", &sub).clicked() {
+            if card(ui, w, "🔀", "Tunnels SSH", &sub).clicked() {
                 *launch = Some(Launch::Tunnels);
             }
         });

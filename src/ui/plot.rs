@@ -189,7 +189,7 @@ impl Plotter {
         ui.horizontal(|ui| {
             ui.label(RichText::new("📈 Traceur").strong());
             let paused = self.paused_at.is_some();
-            if ui.selectable_label(paused, "⏸ Figer").on_hover_text("Fige l'affichage (les mesures continuent d'être enregistrées)").clicked() {
+            if super::style::toggle(ui, paused, "⏸ Figer").on_hover_text("Fige l'affichage (les mesures continuent d'être enregistrées)").clicked() {
                 let now = self.now();
                 self.paused_at = if paused { None } else { Some(now) };
             }
