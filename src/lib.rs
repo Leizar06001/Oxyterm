@@ -12,6 +12,7 @@ pub mod monitor;
 pub mod portable;
 pub mod prompt;
 pub mod remote;
+pub mod rpath;
 pub mod secrets;
 pub mod serial;
 pub mod session;

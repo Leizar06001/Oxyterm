@@ -141,7 +141,7 @@ impl PaneState {
             let names: HashSet<&PathBuf> = entries.iter().map(|e| &e.path).collect();
             self.selected.retain(|p| names.contains(p));
         }
-        self.path_edit = path.display().to_string();
+        self.path_edit = if self.local { path.display().to_string() } else { crate::rpath::text(&path) };
         self.path = path.clone();
         self.requested = path;
         self.entries = entries;

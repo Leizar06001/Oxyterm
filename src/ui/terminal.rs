@@ -3,6 +3,7 @@
 //! d'`alacritty_terminal` ; ce module dessine la grille et traduit le clavier
 //! en octets à envoyer.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
@@ -201,6 +202,11 @@ pub struct KeyOpts<'a> {
 }
 
 pub struct Terminal {
+    /// Identifiant egui, propre à ce terminal et stable : le focus clavier y
+    /// reste même si ce qui l'entoure change (barre de surveillance qui
+    /// apparaît une fois connecté, terminal déplacé dans la disposition).
+    /// Un identifiant tiré de sa place le perdrait à chaque changement.
+    id: Id,
     term: Term<Replies>,
     parser: Processor,
     replies: Replies,
@@ -228,7 +234,9 @@ impl Terminal {
         let replies = Replies::default();
         let (cols, rows) = (80, 24);
         let config = TermConfig { scrolling_history: 10_000, ..TermConfig::default() };
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: Id::new(("terminal", NEXT.fetch_add(1, Ordering::Relaxed))),
             term: Term::new(config, &TermSize::new(cols, rows), replies.clone()),
             parser: Processor::new(),
             replies,
@@ -315,7 +323,8 @@ impl Terminal {
         let pal = palette(prefs.theme);
         let font = FontId::monospace(prefs.font_size);
         let (cw, rh) = ui.ctx().fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (_, rect) = ui.allocate_space(ui.available_size());
+        let resp = ui.interact(rect, self.id, Sense::click_and_drag());
         let id = resp.id;
         if resp.clicked() || resp.drag_started() || std::mem::take(&mut self.focus_next) {
             resp.request_focus();
@@ -1462,6 +1471,45 @@ mod tests {
         }
         run(&mut t, vec![]);
         assert!(t.term.grid().history_size() <= 1_000, "{}", t.term.grid().history_size());
+    }
+
+    /// Le focus reste au terminal quand ce qui l'entoure change : la barre de
+    /// surveillance apparaît une fois la session SSH ouverte, et le terminal
+    /// passe alors dans une zone à part. Avec un identifiant tiré de sa place,
+    /// egui le croyait disparu et lui retirait le focus : la saisie partait
+    /// vers la liste des fichiers.
+    #[test]
+    fn keeps_focus_when_wrapped() {
+        let ctx = egui::Context::default();
+        let mut t = Terminal::new();
+        let keys = KeyOpts { enter: b"\r", ctrl_v_pastes: false };
+        let frame = |t: &mut Terminal, wrapped: bool, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let _ = ctx.run_ui(input, |ui| {
+                ui.label("barre d'outils");
+                out = if wrapped {
+                    let size = ui.available_size() - Vec2::new(0.0, 30.0);
+                    let typed = ui.allocate_ui(size, |ui| t.show(ui, keys)).inner;
+                    ui.label("surveillance");
+                    typed
+                } else {
+                    t.show(ui, keys)
+                };
+            });
+            out
+        };
+        t.grab_focus();
+        frame(&mut t, false, vec![]);
+        frame(&mut t, false, vec![]);
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        frame(&mut t, true, vec![]);
+        frame(&mut t, true, vec![]);
+        assert_eq!(frame(&mut t, true, vec![Event::Text("ls".into())]), b"ls");
     }
 
     #[test]

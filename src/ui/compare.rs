@@ -10,6 +10,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::compare::{CompareEvent, CompareJob, Diff, Item, Status};
 use crate::fsentry::{format_size, format_time};
+use crate::rpath;
 
 use super::pane::Side;
 use super::tab::SessionTab;
@@ -299,10 +300,15 @@ impl CompareView {
 /// file, ou l'erreur.
 pub fn enqueue(tab: &mut SessionTab, roots: &[PathBuf; 2], from: Side, rels: &[PathBuf]) -> Result<usize, String> {
     let (src_root, dst_root) = (&roots[from.idx()], &roots[from.other().idx()]);
+    let remote = |side: Side| !tab.pane(side).is_local();
+    let (src_remote, dst_remote) = (remote(from), remote(from.other()));
     let mut groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for rel in rels {
         let parent = rel.parent().map(PathBuf::from).unwrap_or_default();
-        groups.entry(dst_root.join(&parent)).or_default().push(src_root.join(rel));
+        groups
+            .entry(rpath::join_on(dst_remote, dst_root, &parent))
+            .or_default()
+            .push(rpath::join_on(src_remote, src_root, rel));
     }
     let mut n = 0;
     for (dst, sources) in groups {

@@ -195,7 +195,7 @@ impl Lister {
                 fsentry::list_local(&dir).map_err(|e| format!("{} : {e}", dir.display()))
             }
             Lister::Remote(c, root) => {
-                let dir = root.join(rel);
+                let dir = crate::rpath::join(root, rel);
                 c.fs.list(&dir).map_err(|e| format!("{} : {e}", dir.display()))
             }
         }

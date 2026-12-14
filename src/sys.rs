@@ -5,7 +5,7 @@
 use std::fs::{self, Metadata};
 use std::io;
 use std::net::UdpSocket;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -167,6 +167,36 @@ pub fn loopback_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)>
 // ----------------------------------------------------------------------
 // Fichiers
 // ----------------------------------------------------------------------
+
+/// Chemin absolu résolu (liens, `.`, `..`) d'un dossier local, ou `path` tel
+/// quel s'il ne se résout pas. Sous Windows, `canonicalize` rend un chemin
+/// « verbatim » (`\\?\C:\Users\…`) : déroutant à l'écran, refusé par `cd`
+/// dans un terminal, et où un `/` tapé ensuite n'est plus un séparateur. On
+/// le ramène à la forme habituelle (`C:\Users\…`) ; la bibliothèque standard
+/// ajoute d'elle-même le préfixe aux chemins trop longs.
+pub fn canonical(path: &Path) -> PathBuf {
+    let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if cfg!(windows)
+        && let Some(plain) = p.to_str().and_then(strip_verbatim)
+    {
+        return PathBuf::from(plain);
+    }
+    p
+}
+
+/// `\\?\C:\x` → `C:\x` ; `\\?\UNC\serveur\partage` → `\\serveur\partage`.
+/// `None` pour les autres formes (rien à retirer, ou volume sans lettre).
+fn strip_verbatim(s: &str) -> Option<String> {
+    let rest = s.strip_prefix(r"\\?\")?;
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{unc}"));
+    }
+    match rest.as_bytes() {
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic() => Some(rest.to_string()),
+        [letter, b':'] if letter.is_ascii_alphabetic() => Some(format!("{rest}\\")),
+        _ => None,
+    }
+}
 
 /// Date de modification (secondes depuis 1970).
 pub fn mtime(meta: &Metadata) -> i64 {
@@ -398,6 +428,27 @@ mod tests {
     fn login_shell_path_is_read() {
         let path = login_shell_path().expect("PATH du shell de connexion");
         assert!(path.split(':').any(|d| d == "/usr/bin"), "{path}");
+    }
+
+    #[test]
+    fn verbatim_paths() {
+        assert_eq!(strip_verbatim(r"\\?\C:\Users\moi").as_deref(), Some(r"C:\Users\moi"));
+        assert_eq!(strip_verbatim(r"\\?\D:\").as_deref(), Some(r"D:\"));
+        assert_eq!(strip_verbatim(r"\\?\c:").as_deref(), Some(r"c:\"));
+        assert_eq!(strip_verbatim(r"\\?\UNC\nas\partage\docs").as_deref(), Some(r"\\nas\partage\docs"));
+        assert_eq!(strip_verbatim(r"\\?\Volume{0123}\x"), None);
+        assert_eq!(strip_verbatim(r"C:\Users\moi"), None);
+        assert_eq!(strip_verbatim("/home/moi"), None);
+    }
+
+    #[test]
+    fn canonical_dir() {
+        let dir = std::env::temp_dir();
+        let c = canonical(&dir);
+        assert!(c.is_absolute() && c.is_dir(), "{}", c.display());
+        assert!(!c.to_string_lossy().starts_with(r"\\?\"), "{}", c.display());
+        let missing = dir.join("oxyterm-absent-0f3a");
+        assert_eq!(canonical(&missing), missing);
     }
 
     #[test]

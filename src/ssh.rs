@@ -992,16 +992,37 @@ fn stat_is_dir(st: &FileStat) -> bool {
     st.perm.is_some_and(|p| p & S_IFMT == S_IFDIR)
 }
 
+/// Contenu d'un dossier distant (sans `.` ni `..`) : nom, chemin, description.
+/// Comme `Sftp::readdir`, mais le chemin est construit avec des `/` (sous
+/// Windows, `readdir` le joint par un `\`) et le nom est celui du serveur.
+fn read_dir(sftp: &Sftp, dir: &Path) -> Result<Vec<(String, PathBuf, FileStat)>, ssh2::Error> {
+    let mut handle = sftp.opendir(dir)?;
+    let mut out = Vec::new();
+    loop {
+        match handle.readdir() {
+            Ok((raw, st)) => {
+                let name = raw.to_string_lossy().into_owned();
+                if name != "." && name != ".." {
+                    // Nom brut (octets du serveur hors de Windows) pour le chemin.
+                    out.push((name, crate::rpath::join(dir, &raw), st));
+                }
+            }
+            // LIBSSH2_ERROR_FILE : fin du dossier.
+            Err(e) if e.code() == ErrorCode::Session(-16) => break,
+            // LIBSSH2_ERROR_EAGAIN : session non bloquante, on recommence.
+            Err(e) if e.code() == ErrorCode::Session(-37) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
 /// Liste un dossier distant. Les liens symboliques sont résolus pour savoir
 /// s'ils désignent un dossier.
 pub fn list_remote(sftp: &Sftp, dir: &Path) -> Result<Vec<FileEntry>, ssh2::Error> {
-    let items = sftp.readdir(dir)?;
+    let items = read_dir(sftp, dir)?;
     let mut out = Vec::with_capacity(items.len());
-    for (path, st) in items {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    for (name, path, st) in items {
         let is_link = stat_is_link(&st);
         let (is_dir, size, mtime) = if is_link {
             match sftp.stat(&path) {
@@ -1030,7 +1051,7 @@ pub fn remove_remote(sftp: &Sftp, path: &Path) -> Result<u64, ssh2::Error> {
     let st = sftp.lstat(path)?;
     if stat_is_dir(&st) {
         let mut n = 0;
-        for (child, _) in sftp.readdir(path)? {
+        for (_, child, _) in read_dir(sftp, path)? {
             n += remove_remote(sftp, &child)?;
         }
         sftp.rmdir(path)?;

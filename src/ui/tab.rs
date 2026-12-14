@@ -443,7 +443,9 @@ impl SessionTab {
             // Terminal local : le volet local actif, sinon l'autre.
             None => [self.active_side, self.active_side.other()].into_iter().map(|s| self.pane(s)).find(|p| p.is_local())?,
         };
-        (slot.is_ready() && !slot.view.path.as_os_str().is_empty()).then(|| slot.view.path.to_string_lossy().into_owned())
+        let path = &slot.view.path;
+        (slot.is_ready() && !path.as_os_str().is_empty())
+            .then(|| if slot.is_local() { path.to_string_lossy().into_owned() } else { crate::rpath::text(path) })
     }
 
     /// Une nouvelle session de terminal a été lancée depuis sa barre d'outils.
@@ -578,7 +580,7 @@ impl SessionTab {
                     if dir.is_empty() || dir == "~" {
                         home
                     } else if let Some(rest) = dir.strip_prefix("~/") {
-                        home.join(rest)
+                        crate::rpath::join(&home, rest)
                     } else {
                         PathBuf::from(dir)
                     }
@@ -709,7 +711,7 @@ impl SessionTab {
     pub fn navigate_local(&mut self, side: Side, path: PathBuf) {
         match fsentry::list_local(&path) {
             Ok(entries) => {
-                let path = std::fs::canonicalize(&path).unwrap_or(path);
+                let path = crate::sys::canonical(&path);
                 self.pane_mut(side).view.set_listing(path, entries);
             }
             Err(e) => {
@@ -723,7 +725,7 @@ impl SessionTab {
     }
 
     fn navigate_remote(&mut self, side: Side, path: PathBuf) {
-        let path = normalize_remote(&path);
+        let path = crate::rpath::normalize(&path);
         let view = &mut self.pane_mut(side).view;
         view.requested = path.clone();
         view.loading = true;
@@ -766,8 +768,9 @@ impl SessionTab {
     // ----- Opérations sur les fichiers (renvoient un message d'erreur) -----
 
     pub fn mkdir(&mut self, side: Side, name: &str) -> Option<String> {
-        let full = self.pane(side).view.path.join(name);
-        if !self.pane(side).is_local() {
+        let local = self.pane(side).is_local();
+        let full = crate::rpath::join_on(!local, &self.pane(side).view.path, name);
+        if !local {
             self.send(side, BrowseCmd::Mkdir(full));
             return None;
         }
@@ -783,7 +786,8 @@ impl SessionTab {
 
     pub fn rename(&mut self, side: Side, from: PathBuf, to: PathBuf) -> Option<String> {
         if !self.pane(side).is_local() {
-            self.send(side, BrowseCmd::Rename { from, to });
+            // `with_file_name` du dialogue : `\` sous Windows.
+            self.send(side, BrowseCmd::Rename { from, to: crate::rpath::fix(to) });
             return None;
         }
         if to.exists() {
@@ -1025,29 +1029,15 @@ impl Drop for SessionTab {
     }
 }
 
-/// Résout `.` et `..` dans un chemin distant absolu (sans accès réseau).
-pub fn normalize_remote(p: &Path) -> PathBuf {
-    let mut out = PathBuf::from("/");
-    for c in p.components() {
-        match c {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::Normal(n) => out.push(n),
-            _ => {}
-        }
-    }
-    if p.is_absolute() { out } else { p.to_path_buf() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn swap_keeps_each_pane_whole() {
-        // Chemin résolu (macOS : /var est un lien vers /private/var).
-        let base = std::env::temp_dir().canonicalize().unwrap().join(format!("oxyterm-swap-{}", std::process::id()));
+        // Chemin résolu comme le fait le volet (macOS : /var est un lien vers
+        // /private/var ; Windows : sans préfixe \\?\).
+        let base = crate::sys::canonical(&std::env::temp_dir()).join(format!("oxyterm-swap-{}", std::process::id()));
         let (a, b) = (base.join("a"), base.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();

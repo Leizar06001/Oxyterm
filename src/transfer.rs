@@ -580,6 +580,11 @@ impl<'a> JobRun<'a> {
         Self { job, src, dst, same_place, ctx, shared, last_notify: now, sample_at: now, sample_bytes: 0, file_bytes: 0 }
     }
 
+    /// `dir/name` du côté de la destination (`/` sur un serveur, même sous Windows).
+    fn dst_join(&self, dir: &Path, name: impl AsRef<Path>) -> PathBuf {
+        crate::rpath::join_on(matches!(self.dst, Fs::Remote(_)), dir, name)
+    }
+
     /// Les connexions utilisées répondent-elles encore ?
     fn connections_alive(&self) -> bool {
         [self.src, self.dst].iter().all(|fs| match fs {
@@ -649,7 +654,7 @@ impl<'a> JobRun<'a> {
         for item in &self.job.items {
             self.check_cancel()?;
             let Some(name) = item.src.file_name() else { continue };
-            let dst = self.job.dst_dir.join(name);
+            let dst = self.dst_join(&self.job.dst_dir, name);
             if self.same_place && dst.starts_with(&item.src) {
                 self.record_error(format!(
                     "{} : la destination est la source elle-même ou l'un de ses sous-dossiers",
@@ -862,7 +867,7 @@ impl<'a> JobRun<'a> {
             children.sort();
             for child in children {
                 if let Some(name) = child.file_name() {
-                    let d = dst.join(name);
+                    let d = self.dst_join(&dst, name);
                     self.scan_local(&child, d, ops, false)?;
                 }
             }
@@ -899,7 +904,7 @@ impl<'a> JobRun<'a> {
             };
             children.sort_by(|a, b| a.path.cmp(&b.path));
             for child in children {
-                let d = dst.join(&child.name);
+                let d = self.dst_join(&dst, &child.name);
                 self.scan_remote(rfs, &child.path, Meta::of(&child), d, ops, false)?;
             }
         } else if meta.is_regular() {
@@ -1027,7 +1032,7 @@ impl<'a> JobRun<'a> {
         let replacing = existing_perm.is_some();
         let target = if replacing {
             let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            dst.with_file_name(format!(".{name}.oxyterm-part"))
+            crate::rpath::sibling(dst, &format!(".{name}.oxyterm-part"))
         } else {
             dst.to_path_buf()
         };

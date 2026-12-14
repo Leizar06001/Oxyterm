@@ -150,8 +150,8 @@ pub fn install(fs: &RemoteFs, authorized_keys: &Path, public_line: &str) -> Resu
 
 /// Installation par des commandes du shell (serveur sans SFTP).
 fn install_by_shell(scp: &Scp, authorized_keys: &Path, public_line: &str, blob: &str) -> Result<bool> {
-    let file = sh_quote(&authorized_keys.to_string_lossy());
-    let dir = authorized_keys.parent().map(|d| sh_quote(&d.to_string_lossy())).unwrap_or_else(|| "'.'".into());
+    let file = sh_quote(&crate::rpath::text(authorized_keys));
+    let dir = authorized_keys.parent().map(|d| sh_quote(&crate::rpath::text(d))).unwrap_or_else(|| "'.'".into());
     let script = format!(
         "umask 077; [ -d {dir} ] || mkdir -p -- {dir} || exit 1\n\
          if [ -f {file} ] && grep -qF -- {b} {file}; then echo present; exit 0; fi\n\
@@ -187,7 +187,7 @@ pub fn install_and_verify(
 ) -> Result<Installed> {
     let public_line = public_line_of(private_key)?;
     let conn = ssh::connect(params, cache, prompter)?;
-    let target = authorized_keys.map(Path::to_path_buf).unwrap_or_else(|| conn.home.join(".ssh").join("authorized_keys"));
+    let target = authorized_keys.map(Path::to_path_buf).unwrap_or_else(|| crate::rpath::join(&conn.home, ".ssh/authorized_keys"));
     prompter.status(&format!("Ajout de la clé dans {}…", target.display()));
     let added = install(&conn.fs, &target, &public_line)?;
     let _ = conn.session.disconnect(None, "Clé installée", None);

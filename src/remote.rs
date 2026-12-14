@@ -73,7 +73,7 @@ pub fn sh_quote(s: &str) -> String {
 }
 
 fn q(p: &Path) -> String {
-    sh_quote(&p.to_string_lossy())
+    sh_quote(&crate::rpath::text(p))
 }
 
 /// Accès aux fichiers d'une connexion.
@@ -493,7 +493,7 @@ fn parse_listing(out: &str, dir: &Path, now: i64) -> Vec<FileEntry> {
     lines
         .filter_map(|l| parse(l, now))
         .map(|(name, m)| FileEntry {
-            path: dir.join(&name),
+            path: crate::rpath::join(dir, &name),
             name,
             is_dir: m.is_dir,
             is_link: m.is_link,
