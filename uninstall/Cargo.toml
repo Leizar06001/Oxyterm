@@ -1,0 +1,18 @@
+[package]
+name = "desinstaller-oxyterm"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Désinstalleur d'Oxyterm pour Windows"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Rien de graphique (OpenGL) ni de C : le désinstalleur fonctionne même sur
+# un ordinateur où Oxyterm ne démarre plus.
+[target.'cfg(windows)'.dependencies]
+directories = "6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Security_Credentials",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_WindowsAndMessaging",
+] }

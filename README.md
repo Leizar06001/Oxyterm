@@ -257,6 +257,21 @@ l'application fonctionne seule à partir de macOS 11. Elle est signée « ad hoc
 développeur Apple : au premier lancement d'une copie téléchargée, macOS la bloque. L'ouvrir par
 clic droit → « Ouvrir », ou Réglages Système → Confidentialité et sécurité → « Ouvrir quand même ».
 
+#### Désinstaller sous Windows
+
+Oxyterm n'a pas d'installeur : c'est un exécutable posé où l'on veut. Placer
+`desinstaller-oxyterm.exe` (publié avec chaque version) dans le dossier d'Oxyterm et le lancer :
+après confirmation, il supprime les exécutables `oxyterm*.exe` de ce dossier (dont l'ancienne
+version `….old.exe` laissée par une mise à jour), les réglages et la liste des serveurs
+(`%APPDATA%\oxyterm`), les fichiers temporaires (`%LOCALAPPDATA%\oxyterm`) et les mots de passe
+mémorisés par Oxyterm dans le Gestionnaire d'identification, puis s'efface lui-même. Il garde les
+clés SSH, `known_hosts` (dossier `.ssh`) et les journaux de sessions. Sans interface graphique
+(OpenGL), il fonctionne même si Oxyterm ne démarre plus. Il refuse de commencer tant qu'Oxyterm
+est ouvert.
+
+Si Oxyterm s'arrête sur une erreur (au démarrage par exemple), une boîte de message l'affiche et
+l'erreur est ajoutée à `oxyterm-erreurs.log`, à côté de `config.toml`.
+
 Ces versions sont compilées à chaque push mais n'ont pas encore été essayées en usage réel.
 Limites connues :
 
@@ -312,6 +327,7 @@ Fichiers publiés :
 | `oxyterm_0.2.0-1_amd64.deb` | paquet Debian / Ubuntu |
 | `Oxyterm-x86_64.AppImage` | AppImage Linux (OpenSSL compris) |
 | `oxyterm-windows-x86_64.exe` | exécutable Windows |
+| `desinstaller-oxyterm.exe` | désinstalleur Windows (voir « Désinstaller sous Windows ») |
 | `Oxyterm-0.2.0-macos-arm64.dmg` | image disque macOS, pour une première installation |
 | `Oxyterm-macos-arm64.zip` | `Oxyterm.app` zippée, pour la mise à jour intégrée |
 | `<fichier>.minisig` | signature de chaque fichier (commentaire signé « Oxyterm v0.2.0 fichier ») |
@@ -557,6 +573,7 @@ src/
                    terminal, tunnels, partage redimensionnable des zones
 macos/             construction d'Oxyterm.app et de l'image disque
 packaging/linux/   raccourci de bureau (.deb, AppImage)
+uninstall/         désinstalleur Windows (desinstaller-oxyterm.exe), membre du workspace
 ```
 
 L'interface ne fait jamais d'appel réseau (la recherche et le téléchargement des mises à jour

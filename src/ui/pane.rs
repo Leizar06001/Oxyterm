@@ -425,8 +425,10 @@ pub fn show_pane(ui: &mut Ui, pane: &mut PaneState, opts: &PaneOpts, header: imp
                                 go_up = true;
                             }
                             if dragging_foreign && resp.contains_pointer() {
-                                // Dépôt sur « .. » : dossier parent.
+                                // Dépôt sur « .. » : dossier parent, signalé
+                                // comme un dépôt sur un dossier.
                                 drop_dir = pane.path.parent().map(Path::to_path_buf);
+                                ui_highlight(&resp);
                             }
                             return;
                         }

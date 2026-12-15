@@ -6,6 +6,11 @@ rust-version = "1.94"
 description = "Client SSH/SFTP graphique : terminal, serveurs, transferts de fichiers, tunnels SSH et terminal série"
 license = "GPL-3.0-or-later"
 
+# Désinstalleur Windows (uninstall/, desinstaller-oxyterm.exe) : compilé à
+# part, sans interface graphique, il fonctionne même si Oxyterm ne démarre plus.
+[workspace]
+members = ["uninstall"]
+
 [dependencies]
 eframe = { version = "0.35", default-features = false, features = [
     "accesskit",
@@ -53,7 +58,7 @@ ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 # ssh-ed25519) ni ECDSA : sans eux, les serveurs récents refusent l'échange
 # de clés.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_UI_WindowsAndMessaging"] }
 ssh2 = { version = "0.9", features = ["openssl-on-win32", "vendored-openssl"] }
 
 # Windows : icône et informations de version intégrées à l'exécutable (build.rs).

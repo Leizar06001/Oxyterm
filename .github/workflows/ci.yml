@@ -82,11 +82,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # --workspace : avec les tests du désinstalleur Windows (uninstall/).
       - name: Tests
         shell: bash
-        run: .github/scripts/test.sh
+        run: .github/scripts/test.sh --workspace
 
       - name: Compilation (release)
         run: cargo build --release
@@ -139,13 +140,16 @@ jobs:
         shell: bash
         run: .github/scripts/test.sh --lib
 
+      # Oxyterm et son désinstalleur (uninstall/).
       - name: Compilation (release)
-        run: cargo build --release
+        run: cargo build --release --workspace
 
       - uses: actions/upload-artifact@v4
         with:
           name: oxyterm-windows-x86_64
-          path: target/release/oxyterm.exe
+          path: |
+            target/release/oxyterm.exe
+            target/release/desinstaller-oxyterm.exe
           if-no-files-found: error
 
   # Application Oxyterm.app (OpenSSL compris), livrée dans une image disque :
@@ -255,7 +259,7 @@ jobs:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           mv dist/oxyterm.exe dist/oxyterm-windows-x86_64.exe
-          .github/scripts/publish.sh dist/oxyterm-windows-x86_64.exe
+          .github/scripts/publish.sh dist/oxyterm-windows-x86_64.exe dist/desinstaller-oxyterm.exe
 
   publish-macos:
     name: Version — fichiers macOS
@@ -298,6 +302,7 @@ jobs:
           cp artifacts/oxyterm-linux-x86_64/*.deb dist/
           cp artifacts/oxyterm-linux-x86_64/Oxyterm-x86_64.AppImage dist/
           cp artifacts/oxyterm-windows-x86_64/oxyterm.exe dist/oxyterm-windows-x86_64.exe
+          cp artifacts/oxyterm-windows-x86_64/desinstaller-oxyterm.exe dist/
           cp artifacts/oxyterm-macos-arm64/* dist/
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           .github/scripts/publish.sh dist/SHA256SUMS
