@@ -18,7 +18,9 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   à la main, « 📌 » la fixe (elle ne se replie plus d'elle-même).
 - **Gestionnaire de serveurs** : ajout, modification, duplication, suppression, groupes, recherche.
   Import en lecture seule des hôtes de `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`,
-  `ProxyJump`).
+  `ProxyJump`). Le fichier est suivi : un hôte qui y est ajouté apparaît de lui-même dans la liste
+  (préférences, section Connexion, pour l'arrêter). Un serveur supprimé dans Oxyterm ne revient pas,
+  sauf avec « 📥 Importer ».
 - **Rebond (ProxyJump)** : un serveur peut passer par un autre serveur enregistré (bastion), choisi
   dans sa fiche ; les rebonds s'enchaînent (A par B, B par C). Fichiers, transferts, terminal et
   tunnels passent tous par le rebond ; ses identifiants ne sont demandés qu'une fois par onglet.

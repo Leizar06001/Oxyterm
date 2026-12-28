@@ -219,7 +219,16 @@ pub struct OxyApp {
     updater: update::Updater,
     /// Nouvelle version à lancer à la fermeture (redémarrage après mise à jour).
     relaunch: Option<crate::update::Relaunch>,
+    ssh_watch: SshWatch,
     debug: DebugOpts,
+}
+
+/// Suivi de `~/.ssh/config` : relu quand sa date ou sa taille change.
+struct SshWatch {
+    /// Date et taille à la dernière lecture (`None` : pas encore lu, ou absent).
+    last: Option<(Option<std::time::SystemTime>, u64)>,
+    /// Prochaine vérification (à l'image suivante passé ce moment).
+    next: Instant,
 }
 
 impl OxyApp {
@@ -291,6 +300,7 @@ impl OxyApp {
             secret_results: mpsc::channel(),
             updater: update::Updater::new(notify.clone()),
             relaunch: None,
+            ssh_watch: SshWatch { last: None, next: Instant::now() },
             notify,
             debug: DebugOpts {
                 screenshot: std::env::var_os("OXYTERM_SCREENSHOT").map(PathBuf::from),
@@ -860,6 +870,7 @@ impl OxyApp {
             Ok(text) => {
                 let found = parse_ssh_config(&text);
                 let total = found.len();
+                self.config.remember_ssh_hosts(&found);
                 let added = self.config.import_profiles(found);
                 self.save_config();
                 self.set_flash(
@@ -868,6 +879,43 @@ impl OxyApp {
                 );
             }
             Err(e) => self.set_flash(format!("Lecture de {} : {e}", path.display()), true),
+        }
+    }
+
+    /// Serveurs ajoutés à `~/.ssh/config` : repris dans la liste. Vérifié
+    /// au plus toutes les 2 s, quand l'interface se redessine (retour dans la
+    /// fenêtre, survol…).
+    fn follow_ssh_config(&mut self) {
+        if !self.config.settings.follow_ssh_config || Instant::now() < self.ssh_watch.next {
+            return;
+        }
+        self.ssh_watch.next = Instant::now() + Duration::from_secs(2);
+        let path = home_dir().join(".ssh").join("config");
+        let Ok(meta) = std::fs::metadata(&path) else {
+            self.ssh_watch.last = None;
+            return;
+        };
+        let stamp = (meta.modified().ok(), meta.len());
+        if self.ssh_watch.last == Some(stamp) {
+            return;
+        }
+        self.ssh_watch.last = Some(stamp);
+        // Illisible (encodage) : rien jusqu'au prochain changement ; le bouton
+        // 📥 dit pourquoi.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let (added, changed) = self.config.follow_ssh_config(parse_ssh_config(&text));
+        if changed {
+            self.save_config();
+        }
+        match added.as_slice() {
+            [] => {}
+            [one] => self.set_flash(format!("Serveur « {one} » ajouté depuis ~/.ssh/config"), false),
+            few if few.len() <= 4 => {
+                self.set_flash(format!("Serveurs ajoutés depuis ~/.ssh/config : {}", few.join(", ")), false)
+            }
+            many => self.set_flash(format!("{} serveurs ajoutés depuis ~/.ssh/config", many.len()), false),
         }
     }
 
@@ -2027,6 +2075,7 @@ impl OxyApp {
                 c.connect_timeout_secs = new.connect_timeout_secs;
                 c.restore_tabs = new.restore_tabs;
                 c.check_updates = new.check_updates;
+                c.follow_ssh_config = new.follow_ssh_config;
                 self.apply_settings(ctx);
                 self.save_config();
                 self.set_flash("Préférences enregistrées", false);
@@ -2331,6 +2380,7 @@ impl eframe::App for OxyApp {
         }
         flashes.extend(self.secret_results.1.try_iter());
         self.poll_key_job();
+        self.follow_ssh_config();
         // Zoom des terminaux au clavier : enregistré.
         // Réglages changés hors des préférences (zoom au clavier, 📊, menu
         // Affichage) : enregistrés.

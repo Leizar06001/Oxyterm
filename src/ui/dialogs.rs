@@ -438,6 +438,10 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
             ui.label("Délai de connexion");
             ui.add(egui::DragValue::new(&mut s.connect_timeout_secs).range(1..=600).suffix(" s"));
             ui.end_row();
+            ui.label("~/.ssh/config");
+            ui.checkbox(&mut s.follow_ssh_config, "Ajouter à la liste les serveurs qui y apparaissent")
+                .on_hover_text("Un serveur supprimé dans Oxyterm ne revient pas ; 📥 Importer les reprend tous");
+            ui.end_row();
         });
         prefs_section(ui, "Démarrage", |ui| {
             ui.label("Onglets");

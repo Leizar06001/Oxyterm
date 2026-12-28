@@ -324,6 +324,12 @@ pub struct Settings {
     /// s'il n'ouvre pas les fichiers).
     #[serde(skip_serializing_if = "ServerOpen::is_default")]
     pub server_double_click: ServerOpen,
+    /// Hôtes ajoutés à `~/.ssh/config` repris d'eux-mêmes dans la liste.
+    pub follow_ssh_config: bool,
+    /// Hôtes de `~/.ssh/config` à la dernière lecture : seuls les nouveaux
+    /// sont ajoutés (un serveur importé puis supprimé ne revient pas).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ssh_config_seen: Vec<String>,
 }
 
 /// Ce qu'ouvre un double-clic sur un serveur de la liste.
@@ -445,6 +451,8 @@ impl Default for Settings {
             default_files: FileProtocol::Auto,
             logs_dir: String::new(),
             server_double_click: ServerOpen::Files,
+            follow_ssh_config: true,
+            ssh_config_seen: Vec::new(),
         }
     }
 }
@@ -773,6 +781,32 @@ impl Config {
         added
     }
 
+    /// Suivi de `~/.ssh/config` : ajoute les hôtes apparus depuis la lecture
+    /// précédente, puis retient ceux du fichier. Renvoie les noms ajoutés, et
+    /// si la configuration a changé (à enregistrer).
+    pub fn follow_ssh_config(&mut self, found: Vec<ServerProfile>) -> (Vec<String>, bool) {
+        let seen = &self.settings.ssh_config_seen;
+        let new: Vec<ServerProfile> = found.iter().filter(|p| !seen.contains(&p.name)).cloned().collect();
+        let seen_changed = self.remember_ssh_hosts(&found);
+        let before: Vec<u64> = self.servers.iter().map(|s| s.id).collect();
+        self.import_profiles(new);
+        let added: Vec<String> =
+            self.servers.iter().filter(|s| !before.contains(&s.id)).map(|s| s.name.clone()).collect();
+        let changed = seen_changed || !added.is_empty();
+        (added, changed)
+    }
+
+    /// Retient les hôtes lus dans `~/.ssh/config` (voir `follow_ssh_config`).
+    /// Renvoie s'ils ont changé.
+    pub fn remember_ssh_hosts(&mut self, found: &[ServerProfile]) -> bool {
+        let mut names: Vec<String> = found.iter().map(|p| p.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        let changed = names != self.settings.ssh_config_seen;
+        self.settings.ssh_config_seen = names;
+        changed
+    }
+
     /// Remplit `jump_via` de chaque serveur d'après `jump` (rebonds en chaîne,
     /// boucle ou serveur supprimé : chaîne coupée et rebond ignoré).
     pub fn resolve_jumps(&mut self) {
@@ -817,6 +851,9 @@ impl Config {
 /// autre alias du fichier ou un serveur déjà enregistré). Les blocs `Match`,
 /// les jokers et `Include` sont ignorés.
 pub fn parse_ssh_config(text: &str) -> Vec<ServerProfile> {
+    // Marque d'ordre des octets (Bloc-notes « UTF-8 avec BOM ») : sans quoi
+    // le premier `Host` du fichier n'est pas reconnu.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut profiles: Vec<ServerProfile> = Vec::new();
     // Indices des profils concernés par le bloc `Host` courant.
     let mut current: Vec<usize> = Vec::new();
@@ -1158,5 +1195,35 @@ mod tests {
         assert_eq!(p[1].name, "web2");
         assert_eq!(p[2].host, "db.internal");
         assert_eq!(p[2].username, "");
+    }
+
+    #[test]
+    fn ssh_config_bom() {
+        let p = parse_ssh_config("\u{feff}Host web\r\n  HostName 10.0.0.1\r\n");
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].name, "web");
+        assert_eq!(p[0].host, "10.0.0.1");
+    }
+
+    #[test]
+    fn ssh_config_follow() {
+        let mut c = Config::default();
+        // Première lecture : tout ce qui manque est ajouté.
+        let (added, changed) = c.follow_ssh_config(parse_ssh_config("Host a\nHost b\n"));
+        assert_eq!(added, ["a", "b"]);
+        assert!(changed);
+        // Fichier relu sans changement : rien à faire.
+        assert_eq!(c.follow_ssh_config(parse_ssh_config("Host a\nHost b\n")), (vec![], false));
+        // Serveur supprimé dans Oxyterm : il ne revient pas.
+        c.servers.retain(|s| s.name != "b");
+        let (added, changed) = c.follow_ssh_config(parse_ssh_config("Host a\nHost b\nHost c\n  HostName 10.0.0.3\n"));
+        assert_eq!(added, ["c"]);
+        assert!(changed);
+        assert_eq!(c.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(c.servers[1].host, "10.0.0.3");
+        // Hôte retiré du fichier puis remis : de nouveau ajouté.
+        c.follow_ssh_config(parse_ssh_config("Host a\nHost c\n"));
+        let (added, _) = c.follow_ssh_config(parse_ssh_config("Host a\nHost b\nHost c\n"));
+        assert_eq!(added, ["b"]);
     }
 }
