@@ -135,6 +135,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # OpenSSL, compilé avec Oxyterm, se configure avec Perl. Celui de Git
+      # Bash (trouvé en premier dans l'étape Tests, en bash) n'a plus tous les
+      # modules voulus (Locale::Maketext::Simple) : celui de Windows est imposé.
+      - name: Perl pour OpenSSL
+        shell: pwsh
+        run: |
+          $perl = Get-Command perl.exe -All | Where-Object { $_.Source -notmatch '\\Git\\' } | Select-Object -First 1
+          if (-not $perl) { Write-Error "Perl de Windows introuvable"; exit 1 }
+          & $perl.Source -e 'print "$^X $^V\n"'
+          "OPENSSL_SRC_PERL=$($perl.Source)" >> $env:GITHUB_ENV
+
       # Tests unitaires (les tests d'intégration lancent un sshd : Linux seulement).
       - name: Tests
         shell: bash
