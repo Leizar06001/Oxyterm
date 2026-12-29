@@ -15,6 +15,17 @@ pub struct HostKeyInfo {
     /// Types de clés déjà connus pour cet hôte (autre algorithme).
     pub other_types: Vec<String>,
     pub known_hosts: PathBuf,
+    /// Hôte déjà connu avec une autre clé du même type : la machine a changé,
+    /// ou la connexion est interceptée. Accepter remplace l'ancienne clé.
+    pub changed: Option<ChangedKey>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChangedKey {
+    /// Empreinte de la clé enregistrée.
+    pub old_fingerprint: String,
+    /// Sa ligne dans `known_hosts` (1 = première).
+    pub line: usize,
 }
 
 #[derive(Debug, Clone)]

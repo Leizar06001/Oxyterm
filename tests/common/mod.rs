@@ -140,6 +140,7 @@ pub struct AutoPrompter {
 impl Prompter for AutoPrompter {
     fn ask(&self, kind: PromptKind) -> PromptReply {
         let tag = match &kind {
+            PromptKind::HostKey(i) if i.changed.is_some() => format!("hostkey-changed:{}", i.key_type),
             PromptKind::HostKey(i) => format!("hostkey:{}", i.key_type),
             PromptKind::Secret { .. } => "secret".to_string(),
             PromptKind::KeyboardInteractive { .. } => "kbd".to_string(),

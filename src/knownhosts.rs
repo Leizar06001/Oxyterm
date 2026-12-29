@@ -6,8 +6,9 @@
 //! aussi les entrées hachées (`HashKnownHosts yes`, défaut sur Debian/Ubuntu),
 //! les jokers, les négations et les marqueurs `@revoked` / `@cert-authority`.
 //!
-//! Le fichier de l'utilisateur n'est jamais réécrit : on ne fait qu'y ajouter
-//! des lignes.
+//! On ajoute des lignes au fichier de l'utilisateur ; il n'est réécrit que
+//! pour remplacer, à sa demande, la clé d'un hôte qui a changé (comme
+//! `ssh-keygen -R`, l'ancien fichier gardé en `.old`).
 
 use std::fs;
 use std::io::{self, Write};
@@ -17,12 +18,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostKeyStatus {
     Match,
-    /// L'hôte est connu avec une clé du même type, mais différente.
-    Mismatch { line: usize },
+    /// L'hôte est connu avec une clé du même type, mais différente
+    /// (`old_key`, à la ligne `line`).
+    Mismatch { line: usize, old_key: Vec<u8> },
     /// L'hôte est inconnu pour ce type de clé (`other_types` : types déjà connus).
     NotFound { other_types: Vec<String> },
     Revoked,
@@ -81,6 +84,11 @@ pub fn fingerprint_from_sha256(digest: &[u8]) -> String {
     format!("SHA256:{}", B64.encode(digest).trim_end_matches('='))
 }
 
+/// Empreinte façon OpenSSH d'une clé publique (« blob » SSH).
+pub fn fingerprint(blob: &[u8]) -> String {
+    fingerprint_from_sha256(&Sha256::digest(blob))
+}
+
 fn hmac_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key).expect("HMAC accepte toute taille de clé");
     mac.update(data);
@@ -115,6 +123,34 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Une ligne du fichier (`line` : son numéro, 1 = première). `None` pour un
+/// commentaire, une ligne vide ou illisible.
+fn parse_line(line: usize, raw: &str) -> Option<Entry> {
+    let text = raw.trim();
+    if text.is_empty() || text.starts_with('#') {
+        return None;
+    }
+    let mut fields = text.split_whitespace();
+    let mut first = fields.next()?;
+    let marker = match first {
+        "@cert-authority" => Marker::CertAuthority,
+        "@revoked" => Marker::Revoked,
+        _ => Marker::None,
+    };
+    if marker != Marker::None {
+        first = fields.next()?;
+    }
+    let (key_type, key_b64) = (fields.next()?, fields.next()?);
+    let key = B64.decode(key_b64).ok()?;
+    let hosts = if let Some(rest) = first.strip_prefix("|1|") {
+        let (salt, hash) = rest.split_once('|')?;
+        Hosts::Hashed { salt: B64.decode(salt).ok()?, hash: B64.decode(hash).ok()? }
+    } else {
+        Hosts::Patterns(first.split(',').map(str::to_string).collect())
+    };
+    Some(Entry { line, marker, hosts, key_type: key_type.to_string(), key })
+}
+
 impl KnownHosts {
     pub fn load(path: &Path) -> io::Result<Self> {
         match fs::read_to_string(path) {
@@ -125,43 +161,7 @@ impl KnownHosts {
     }
 
     pub fn parse(text: &str) -> Self {
-        let mut entries = Vec::new();
-        for (idx, raw) in text.lines().enumerate() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut fields = line.split_whitespace();
-            let mut first = fields.next().unwrap_or_default();
-            let marker = match first {
-                "@cert-authority" => Marker::CertAuthority,
-                "@revoked" => Marker::Revoked,
-                _ => Marker::None,
-            };
-            if marker != Marker::None {
-                first = fields.next().unwrap_or_default();
-            }
-            let (Some(key_type), Some(key_b64)) = (fields.next(), fields.next()) else {
-                continue;
-            };
-            let Ok(key) = B64.decode(key_b64) else { continue };
-            let hosts = if let Some(rest) = first.strip_prefix("|1|") {
-                let Some((salt, hash)) = rest.split_once('|') else { continue };
-                let (Ok(salt), Ok(hash)) = (B64.decode(salt), B64.decode(hash)) else {
-                    continue;
-                };
-                Hosts::Hashed { salt, hash }
-            } else {
-                Hosts::Patterns(first.split(',').map(str::to_string).collect())
-            };
-            entries.push(Entry {
-                line: idx + 1,
-                marker,
-                hosts,
-                key_type: key_type.to_string(),
-                key,
-            });
-        }
+        let entries = text.lines().enumerate().filter_map(|(idx, raw)| parse_line(idx + 1, raw)).collect();
         Self { entries }
     }
 
@@ -207,7 +207,7 @@ impl KnownHosts {
     pub fn check(&self, host: &str, port: u16, key: &[u8]) -> HostKeyStatus {
         let key_type = key_type_of(key).unwrap_or_default();
         let mut matched = false;
-        let mut mismatch = None;
+        let mut mismatch: Option<&Entry> = None;
         let mut other_types = Vec::new();
         for e in self.entries_for(host, port) {
             match e.marker {
@@ -217,7 +217,7 @@ impl KnownHosts {
                     if e.key == key {
                         matched = true;
                     } else if e.key_type == key_type {
-                        mismatch.get_or_insert(e.line);
+                        mismatch.get_or_insert(e);
                     } else if !other_types.contains(&e.key_type) {
                         other_types.push(e.key_type.clone());
                     }
@@ -226,8 +226,8 @@ impl KnownHosts {
         }
         if matched {
             HostKeyStatus::Match
-        } else if let Some(line) = mismatch {
-            HostKeyStatus::Mismatch { line }
+        } else if let Some(e) = mismatch {
+            HostKeyStatus::Mismatch { line: e.line, old_key: e.key.clone() }
         } else {
             HostKeyStatus::NotFound { other_types }
         }
@@ -271,9 +271,9 @@ pub fn hostkey_preferences(known_types: &[String]) -> String {
     prefs.join(",")
 }
 
-/// Ajoute une ligne au fichier `known_hosts` (créé au besoin, avec son dossier
-/// en 0700). L'entrée est hachée si `hashed` est vrai.
-pub fn append_known_host(path: &Path, host: &str, port: u16, key: &[u8], hashed: bool) -> io::Result<()> {
+/// Ligne de `known_hosts` pour `key` (hôte haché si `hashed`), sans retour à
+/// la ligne.
+fn entry_line(host: &str, port: u16, key: &[u8], hashed: bool) -> io::Result<String> {
     let key_type = key_type_of(key)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "clé d'hôte illisible"))?;
     let spec = host_spec(host, port);
@@ -284,6 +284,13 @@ pub fn append_known_host(path: &Path, host: &str, port: u16, key: &[u8], hashed:
     } else {
         spec
     };
+    Ok(format!("{host_field} {key_type} {}", B64.encode(key)))
+}
+
+/// Ajoute une ligne au fichier `known_hosts` (créé au besoin, avec son dossier
+/// en 0700). L'entrée est hachée si `hashed` est vrai.
+pub fn append_known_host(path: &Path, host: &str, port: u16, key: &[u8], hashed: bool) -> io::Result<()> {
+    let entry = entry_line(host, port, key, hashed)?;
     if let Some(dir) = path.parent()
         && !dir.exists()
     {
@@ -299,8 +306,93 @@ pub fn append_known_host(path: &Path, host: &str, port: u16, key: &[u8], hashed:
     if needs_newline {
         line.push('\n');
     }
-    line.push_str(&format!("{host_field} {key_type} {}\n", B64.encode(key)));
+    line.push_str(&entry);
+    line.push('\n');
     f.write_all(line.as_bytes())
+}
+
+/// Retire de `text` les clés enregistrées pour `host:port`, comme
+/// `ssh-keygen -R` : toutes celles de l'hôte (la machine a changé), de tout
+/// type. Une ligne qui nomme aussi d'autres hôtes ne perd que celui-ci ; une
+/// ligne qui ne le vise que par un joker reste telle quelle ; `@revoked` et
+/// `@cert-authority` ne sont pas touchés. Renvoie le texte et le nombre de
+/// lignes modifiées ou retirées.
+fn remove_host(text: &str, host: &str, port: u16) -> (String, usize) {
+    let spec = host_spec(host, port);
+    let mut out = String::with_capacity(text.len());
+    let mut changed = 0;
+    for (idx, raw) in text.split_inclusive('\n').enumerate() {
+        let Some(e) = parse_line(idx + 1, raw).filter(|e| e.marker == Marker::None && KnownHosts::matches(e, &spec))
+        else {
+            out.push_str(raw);
+            continue;
+        };
+        let Hosts::Patterns(patterns) = &e.hosts else {
+            // Entrée hachée : elle ne vise que cet hôte.
+            changed += 1;
+            continue;
+        };
+        let keep: Vec<&str> =
+            patterns.iter().map(String::as_str).filter(|p| !p.eq_ignore_ascii_case(&spec)).collect();
+        if keep.len() == patterns.len() {
+            out.push_str(raw);
+            continue;
+        }
+        changed += 1;
+        if keep.iter().all(|p| p.starts_with('!')) {
+            continue;
+        }
+        // Champ des hôtes réécrit, le reste de la ligne (clé, commentaire,
+        // fin de ligne) gardé tel quel.
+        let start = raw.len() - raw.trim_start().len();
+        let end = raw[start..].find(char::is_whitespace).map_or(raw.len(), |i| start + i);
+        out.push_str(&raw[..start]);
+        out.push_str(&keep.join(","));
+        out.push_str(&raw[end..]);
+    }
+    (out, changed)
+}
+
+/// Remplace la clé enregistrée pour un hôte dont la clé a changé : ses
+/// anciennes entrées sont retirées (voir [`remove_host`]) et `key` ajoutée.
+/// L'ancien fichier est gardé à côté, avec `.old` à la fin de son nom ; un
+/// lien symbolique reste un lien (le fichier visé est réécrit).
+pub fn replace_known_host(path: &Path, host: &str, port: u16, key: &[u8], hashed: bool) -> io::Result<()> {
+    let entry = entry_line(host, port, key, hashed)?;
+    let path = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path)?,
+        _ => path.to_path_buf(),
+    };
+    let text = fs::read_to_string(&path)?;
+    let (mut text, _) = remove_host(&text, host, port);
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&entry);
+    text.push('\n');
+
+    let with_suffix = |suffix: &str| {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        path.with_file_name(name)
+    };
+    fs::copy(&path, with_suffix(".old"))?;
+    // Écrit à côté puis renommé : jamais de fichier à moitié écrit.
+    let tmp = with_suffix(".oxyterm-tmp");
+    let written = (|| {
+        let mut f = crate::sys::private_file().create(true).truncate(true).write(true).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        if let Ok(m) = fs::metadata(&path) {
+            fs::set_permissions(&tmp, m.permissions())?;
+        }
+        fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -330,7 +422,7 @@ mod tests {
         assert_eq!(kh.check("server.lan", 2222, &rsa), HostKeyStatus::Match);
         // Même type, clé différente : alerte.
         let other_ed = blob("ssh-ed25519", b"ZZZZ");
-        assert_eq!(kh.check("server.lan", 22, &other_ed), HostKeyStatus::Mismatch { line: 2 });
+        assert_eq!(kh.check("server.lan", 22, &other_ed), HostKeyStatus::Mismatch { line: 2, old_key: ed.clone() });
         // Type différent : simplement inconnu (pas de fausse alerte).
         let ecdsa = blob("ecdsa-sha2-nistp256", b"CCCC");
         assert_eq!(
@@ -373,6 +465,71 @@ mod tests {
         let kh = KnownHosts::load(&path).unwrap();
         assert_eq!(kh.check("host.test", 2222, &ed), HostKeyStatus::Match);
         assert_eq!(kh.check("plain.test", 22, &ed), HostKeyStatus::Match);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn remove_host_entries() {
+        let k = encode_b64(&blob("ssh-ed25519", b"OLD"));
+        let r = encode_b64(&blob("ssh-rsa", b"OLD"));
+        let text = format!(
+            "# garder\r\n\
+             10.0.0.5 ssh-ed25519 {k}\r\n\
+             10.0.0.5 ssh-rsa {r}\r\n\
+             srv.lan,10.0.0.5,!x  ssh-ed25519 {k} commentaire\r\n\
+             10.0.0.*  ssh-ed25519 {k}\r\n\
+             10.0.0.50 ssh-ed25519 {k}\r\n\
+             [10.0.0.5]:2222 ssh-ed25519 {k}\r\n\
+             @revoked 10.0.0.5 ssh-ed25519 {k}\r\n\
+             10.0.0.5,!y ssh-ed25519 {k}"
+        );
+        let (out, changed) = remove_host(&text, "10.0.0.5", 22);
+        assert_eq!(changed, 4);
+        assert_eq!(
+            out,
+            format!(
+                "# garder\r\n\
+                 srv.lan,!x  ssh-ed25519 {k} commentaire\r\n\
+                 10.0.0.*  ssh-ed25519 {k}\r\n\
+                 10.0.0.50 ssh-ed25519 {k}\r\n\
+                 [10.0.0.5]:2222 ssh-ed25519 {k}\r\n\
+                 @revoked 10.0.0.5 ssh-ed25519 {k}\r\n"
+            )
+        );
+        // Entrée hachée : retirée ; port précisé : seule la bonne.
+        let salt = b"0123456789abcdefghij";
+        let hashed = format!(
+            "|1|{}|{} ssh-ed25519 {k}\n[h]:2222 ssh-ed25519 {k}\n",
+            B64.encode(salt),
+            B64.encode(hmac_sha1(salt, b"[h]:2222"))
+        );
+        assert_eq!(remove_host(&hashed, "H", 2222), (String::new(), 2));
+    }
+
+    #[test]
+    fn replace_then_match() {
+        let dir = std::env::temp_dir().join(format!("oxyterm-kh-replace-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        let old = blob("ssh-ed25519", b"OLD");
+        let new = blob("ssh-ed25519", b"NEW");
+        append_known_host(&path, "other", 22, &old, false).unwrap();
+        append_known_host(&path, "box", 22, &old, false).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(matches!(KnownHosts::load(&path).unwrap().check("box", 22, &new), HostKeyStatus::Mismatch { line: 2, .. }));
+
+        replace_known_host(&path, "box", 22, &new, false).unwrap();
+        let kh = KnownHosts::load(&path).unwrap();
+        assert_eq!(kh.check("box", 22, &new), HostKeyStatus::Match);
+        assert_eq!(kh.check("box", 22, &old), HostKeyStatus::Mismatch { line: 2, old_key: new.clone() });
+        assert_eq!(kh.check("other", 22, &old), HostKeyStatus::Match);
+        assert_eq!(fs::read_to_string(dir.join("known_hosts.old")).unwrap(), before);
+        assert!(!dir.join("known_hosts.oxyterm-tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         fs::remove_dir_all(&dir).ok();
     }
 }

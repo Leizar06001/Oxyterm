@@ -10,7 +10,7 @@ use crate::config::{
     local_username,
 };
 use crate::fsentry::{self, FileEntry};
-use crate::prompt::{ConflictChoice, HostKeyDecision, PromptKind, PromptReply};
+use crate::prompt::{ConflictChoice, HostKeyDecision, HostKeyInfo, PromptKind, PromptReply};
 use crate::serial::{self, BAUD_RATES, LineEnding, PortInfo};
 use crate::tunnel::{TunnelKind, TunnelSpec};
 
@@ -1103,6 +1103,53 @@ pub fn show_prompt(ctx: &egui::Context, tab: &mut SessionTab) -> Option<PromptRe
     prompt_modal(ctx, Id::new(("oxyterm-prompt", tab.id)), &title, &kind, &mut tab.prompt_inputs, &mut tab.prompt_fresh)
 }
 
+/// Clé d'hôte changée : alerte, puis annuler ou remplacer l'ancienne clé.
+fn host_key_changed(ui: &mut Ui, info: &HostKeyInfo) -> Option<PromptReply> {
+    let changed = info.changed.as_ref()?;
+    let spec = if info.port == 22 { info.host.clone() } else { format!("{}:{}", info.host, info.port) };
+    ui.heading(RichText::new("⚠ La clé du serveur a changé").color(ui.visuals().error_fg_color));
+    ui.add_space(4.0);
+    ui.label(format!("{spec} ne présente plus la clé enregistrée pour lui."));
+    ui.label(
+        "Soit la machine a changé (réinstallée, remplacée, ou une autre a pris cette adresse), \
+         soit quelqu'un intercepte la connexion.",
+    );
+    ui.add_space(4.0);
+    egui::Grid::new("hostkey-changed").num_columns(2).show(ui, |ui| {
+        ui.label("Clé reçue");
+        ui.monospace(format!("{} {}", info.key_type, info.fingerprint));
+        ui.end_row();
+        ui.label("Clé enregistrée");
+        ui.monospace(&changed.old_fingerprint);
+        ui.end_row();
+        ui.label("Fichier");
+        ui.monospace(format!("{}, ligne {}", info.known_hosts.display(), changed.line));
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    style::hint(
+        ui,
+        "Ne continuez que si vous savez pourquoi la clé a changé. En cas de doute, vérifiez l'empreinte \
+         reçue auprès de l'administrateur du serveur.",
+    );
+    let mut r = None;
+    style::dialog_buttons(ui, |ui| {
+        if style::danger(ui, "Remplacer la clé et se connecter")
+            .on_hover_text(format!(
+                "Retire l'ancienne clé de {} (copie gardée en .old) et enregistre la nouvelle",
+                info.known_hosts.display()
+            ))
+            .clicked()
+        {
+            r = Some(PromptReply::HostKey(HostKeyDecision::AcceptAndSave));
+        }
+        if ui.button("Annuler").clicked() {
+            r = Some(PromptReply::HostKey(HostKeyDecision::Reject));
+        }
+    });
+    r
+}
+
 fn remember_checkbox(ui: &mut Ui, remember: &mut bool) {
     ui.checkbox(remember, "Mémoriser dans le trousseau du système").on_hover_text(
         "Enregistré par le système (GNOME Keyring, KWallet, Trousseau macOS, Gestionnaire \
@@ -1194,6 +1241,7 @@ pub fn prompt_modal(
                 });
                 r
             }
+            PromptKind::HostKey(info) if info.changed.is_some() => host_key_changed(ui, info),
             PromptKind::HostKey(info) => {
                 ui.heading("🔐 Serveur inconnu");
                 ui.add_space(4.0);

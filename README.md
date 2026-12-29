@@ -58,8 +58,10 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
   vérifie.
 - **Vérification des clés d'hôte** via `~/.ssh/known_hosts`, compatible OpenSSH : entrées hachées,
   jokers, `[hôte]:port`, `@revoked`. Si la clé est inconnue, l'empreinte SHA256 s'affiche et doit
-  être acceptée. Si la clé a changé, la connexion est refusée avec un avertissement.
-  Le fichier n'est jamais réécrit : on y ajoute seulement des lignes.
+  être acceptée. Si la clé a changé (machine réinstallée ou remplacée, ou connexion interceptée),
+  une alerte montre l'ancienne et la nouvelle empreinte : « Annuler », ou « Remplacer la clé et se
+  connecter », qui retire l'ancienne entrée comme `ssh-keygen -R` (copie de l'ancien fichier en
+  `known_hosts.old`) et enregistre la nouvelle. Sinon, on ne fait qu'ajouter des lignes au fichier.
 - **Deux volets côte à côte**, chacun affichant cet ordinateur ou n'importe quel serveur
   (liste en haut du volet, ou clic droit sur un serveur → « Afficher dans le volet gauche / droit ») :
   - barre de chemin éditable, dossier parent, dossier personnel, actualisation ;
@@ -487,7 +489,8 @@ cargo test
 Le test d'intégration `tests/sftp_integration.rs` lance un `sshd` jetable sur 127.0.0.1 (port
 libre, clés générées pour l'occasion, sans toucher à `~/.ssh`). Il vérifie :
 
-- l'acceptation d'une clé d'hôte inconnue, puis le refus d'une clé modifiée ;
+- l'acceptation d'une clé d'hôte inconnue ; pour une clé modifiée, le refus, puis le remplacement
+  de l'ancienne entrée (`known_hosts.old` gardé) ;
 - l'authentification par clé chiffrée ;
 - l'envoi et le téléchargement récursifs, comparés octet par octet ;
 - la copie directe entre deux serveurs (arborescence, remplacement, refus d'un conflit, refus de

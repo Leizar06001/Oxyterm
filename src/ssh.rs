@@ -14,7 +14,7 @@ use ssh2::{ErrorCode, FileStat, HashType, KeyboardInteractivePrompt, MethodType,
 use crate::config::{AuthMethod, ServerProfile, home_dir};
 use crate::fsentry::FileEntry;
 use crate::knownhosts::{self, HostKeyStatus, KnownHosts};
-use crate::prompt::{HostKeyDecision, HostKeyInfo, PromptKind, PromptReply, Prompter};
+use crate::prompt::{ChangedKey, HostKeyDecision, HostKeyInfo, PromptKind, PromptReply, Prompter};
 use crate::secrets::{self, SecretId};
 
 const S_IFMT: u32 = 0o170000;
@@ -259,17 +259,45 @@ fn verify_host_key(
             "La clé d'hôte de {host} ({key_type}, {fingerprint}) est marquée comme révoquée dans {}. Connexion refusée.",
             params.known_hosts.display()
         ),
-        HostKeyStatus::Mismatch { line } => bail!(
-            "ATTENTION : LA CLÉ D'HÔTE DE {host} A CHANGÉ !\n\n\
-             Quelqu'un intercepte peut-être la connexion (attaque de l'homme du milieu), \
-             ou bien la clé du serveur a été légitimement remplacée.\n\n\
-             Clé reçue : {key_type} {fingerprint}\n\
-             Clé enregistrée : {} ligne {line}\n\n\
-             Connexion refusée. Si le changement est attendu, supprimez l'ancienne entrée avec :\n\
-             ssh-keygen -R {}",
-            params.known_hosts.display(),
-            knownhosts::host_spec(host, prof.port)
-        ),
+        // Clé changée : alerte ; accepter remplace l'ancienne clé dans le
+        // fichier (comme ssh-keygen -R puis un nouvel ajout).
+        HostKeyStatus::Mismatch { line, old_key } => {
+            if cache.accepted_host_key().as_deref() == Some(key.as_slice()) {
+                return Ok(());
+            }
+            let info = HostKeyInfo {
+                host: host.to_string(),
+                port: prof.port,
+                key_type,
+                fingerprint: fingerprint.clone(),
+                other_types: Vec::new(),
+                known_hosts: params.known_hosts.clone(),
+                changed: Some(ChangedKey { old_fingerprint: knownhosts::fingerprint(&old_key), line }),
+            };
+            match prompter.ask(PromptKind::HostKey(info)) {
+                PromptReply::HostKey(HostKeyDecision::AcceptAndSave) => {
+                    let hashed = known.has_hashed_entries();
+                    match knownhosts::replace_known_host(&params.known_hosts, host, prof.port, &key, hashed) {
+                        Ok(()) => prompter.status(&format!(
+                            "Nouvelle clé de {host} enregistrée ({fingerprint}) ; ancien fichier gardé en {}.old",
+                            params.known_hosts.display()
+                        )),
+                        Err(e) => prompter.status(&format!(
+                            "Nouvelle clé acceptée pour cette session, mais non enregistrée dans {} : {e}",
+                            params.known_hosts.display()
+                        )),
+                    }
+                    cache.set_accepted_host_key(key);
+                    Ok(())
+                }
+                _ => bail!(
+                    "La clé d'hôte de {host} a changé (reçue : {fingerprint}) : connexion annulée.\n\
+                     Pour se connecter, accepter la nouvelle clé dans la fenêtre d'alerte \
+                     (ou retirer l'ancienne : ssh-keygen -R {})",
+                    knownhosts::host_spec(host, prof.port)
+                ),
+            }
+        }
         HostKeyStatus::NotFound { other_types } => {
             if cache.accepted_host_key().as_deref() == Some(key.as_slice()) {
                 return Ok(());
@@ -281,6 +309,7 @@ fn verify_host_key(
                 fingerprint,
                 other_types,
                 known_hosts: params.known_hosts.clone(),
+                changed: None,
             };
             match prompter.ask(PromptKind::HostKey(info)) {
                 PromptReply::HostKey(HostKeyDecision::AcceptAndSave) => {

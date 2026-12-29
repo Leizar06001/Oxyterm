@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use common::{AutoPrompter, keygen, params, start_sshd};
 use oxyterm::config::ConflictPolicy;
 use oxyterm::edit::{EditEvent, EditSession, EditState};
-use oxyterm::prompt::{PromptKind, PromptReply, Prompter};
+use oxyterm::prompt::{NoPrompt, PromptKind, PromptReply, Prompter};
 use oxyterm::session::{BrowseCmd, SessionEvent, spawn_session};
 use oxyterm::ssh::{self, AuthCache};
 use oxyterm::transfer::{JobState, TransferEnd, TransferItem, TransferManager};
@@ -141,19 +141,34 @@ fn end_to_end_against_local_sshd() {
     ssh::connect(&params(&server, "client_enc", &known_hosts), &cache3, &prompter3b).expect("clé chiffrée (cache)");
     assert!(prompter3b.asked.lock().unwrap().is_empty());
 
-    // --- 3. Clé d'hôte modifiée : connexion refusée.
+    // --- 3. Clé d'hôte modifiée : alerte ; annulée, rien ne change.
     let fake_kh = base.join("known_hosts_fake");
     let other = base.join("other_host_key");
     keygen(&other, "");
     let other_pub = fs::read_to_string(other.with_extension("pub")).unwrap();
     let mut parts = other_pub.split_whitespace();
     let (kt, kb) = (parts.next().unwrap(), parts.next().unwrap());
-    fs::write(&fake_kh, format!("[127.0.0.1]:{} {kt} {kb}\n", server.port)).unwrap();
-    let err = match ssh::connect(&params(&server, "client_key", &fake_kh), &AuthCache::default(), &AutoPrompter::default()) {
+    let fake = format!("autre.lan ssh-ed25519 {kb}\n[127.0.0.1]:{} {kt} {kb}\n", server.port);
+    fs::write(&fake_kh, &fake).unwrap();
+    let err = match ssh::connect(&params(&server, "client_key", &fake_kh), &AuthCache::default(), &NoPrompt) {
         Ok(_) => panic!("la connexion aurait dû être refusée"),
         Err(e) => format!("{e:#}"),
     };
-    assert!(err.contains("A CHANGÉ"), "{err}");
+    assert!(err.contains("a changé"), "{err}");
+    assert_eq!(fs::read_to_string(&fake_kh).unwrap(), fake);
+
+    // Acceptée : l'ancienne clé est remplacée (fichier d'origine en .old),
+    // la connexion suivante ne demande plus rien.
+    let prompter_kh = AutoPrompter::default();
+    ssh::connect(&params(&server, "client_key", &fake_kh), &AuthCache::default(), &prompter_kh).expect("clé remplacée");
+    assert_eq!(*prompter_kh.asked.lock().unwrap(), vec!["hostkey-changed:ssh-ed25519".to_string()]);
+    let replaced = fs::read_to_string(&fake_kh).unwrap();
+    assert!(replaced.starts_with(&format!("autre.lan ssh-ed25519 {kb}\n")), "{replaced}");
+    assert!(!replaced.contains(&format!("]:{} {kt} {kb}", server.port)), "{replaced}");
+    assert_eq!(fs::read_to_string(base.join("known_hosts_fake.old")).unwrap(), fake);
+    let prompter_kh2 = AutoPrompter::default();
+    ssh::connect(&params(&server, "client_key", &fake_kh), &AuthCache::default(), &prompter_kh2).expect("nouvelle clé connue");
+    assert!(prompter_kh2.asked.lock().unwrap().is_empty());
 
     // --- 4. Session de navigation + transferts, comme le fait l'interface.
     let notify: oxyterm::session::Notify = Arc::new(|| {});
