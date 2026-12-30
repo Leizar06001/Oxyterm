@@ -60,7 +60,7 @@ pub struct PaneSlot {
 }
 
 impl PaneSlot {
-    fn new(side: Side, profile: Option<ServerProfile>, known_hosts: &Path, timeout: Duration) -> Self {
+    fn new(side: Side, profile: Option<ServerProfile>, known_hosts: &Path, timeout: Duration, keepalive: u32) -> Self {
         match profile {
             None => Self { end: TransferEnd::local(), remote: None, view: PaneState::new(side, true) },
             Some(profile) => {
@@ -69,6 +69,7 @@ impl PaneSlot {
                     known_hosts: known_hosts.to_path_buf(),
                     connect_timeout: timeout,
                     op_timeout: Duration::from_secs(120),
+                    keepalive,
                 };
                 Self {
                     end: TransferEnd::remote(params, Arc::new(AuthCache::default())),
@@ -143,6 +144,7 @@ pub struct SessionTab {
     notify: Notify,
     known_hosts: PathBuf,
     connect_timeout: Duration,
+    keepalive: u32,
     /// Source des fichiers déposés depuis le gestionnaire de fichiers.
     drop_source: Arc<TransferEnd>,
     /// Fichiers distants ouverts dans un éditeur local.
@@ -176,6 +178,7 @@ impl SessionTab {
     ) -> Self {
         let known_hosts = settings.known_hosts_path();
         let timeout = Duration::from_secs(settings.connect_timeout_secs.max(1));
+        let keepalive = settings.keepalive();
         // Dossier local de départ : celui du profil affiché en face, s'il y en a un.
         let local_dir = [&left, &right]
             .into_iter()
@@ -185,8 +188,8 @@ impl SessionTab {
         let mut tab = Self {
             id,
             panes: [
-                PaneSlot::new(Side::Left, left, &known_hosts, timeout),
-                PaneSlot::new(Side::Right, right, &known_hosts, timeout),
+                PaneSlot::new(Side::Left, left, &known_hosts, timeout, keepalive),
+                PaneSlot::new(Side::Right, right, &known_hosts, timeout, keepalive),
             ],
             transfers: {
                 let t = TransferManager::new(notify.clone(), settings.conflict_policy);
@@ -201,6 +204,7 @@ impl SessionTab {
             notify,
             known_hosts,
             connect_timeout: timeout,
+            keepalive,
             drop_source: TransferEnd::local(),
             edits: Vec::new(),
             term: None,
@@ -384,6 +388,7 @@ impl SessionTab {
             target,
             self.known_hosts.clone(),
             self.connect_timeout,
+            self.keepalive,
             auth,
             self.notify.clone(),
         ));
@@ -459,7 +464,7 @@ impl SessionTab {
         let old = self.pane(side).end.id;
         self.drop_prompts(PromptOrigin::Pane(old));
         let what = profile.as_ref().map(|p| p.display_name()).unwrap_or_else(|| "cet ordinateur".into());
-        self.panes[side.idx()] = PaneSlot::new(side, profile, &self.known_hosts, self.connect_timeout);
+        self.panes[side.idx()] = PaneSlot::new(side, profile, &self.known_hosts, self.connect_timeout, self.keepalive);
         self.update_live();
         self.log(LogLevel::Info, format!("Volet {} : {what}", side.name()));
         if self.pane(side).is_local() {

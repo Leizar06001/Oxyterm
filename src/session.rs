@@ -115,13 +115,20 @@ fn browse_worker(
 
     let lost = |e: &RemoteError| -> Option<String> { e.lost.then(|| format!("Connexion perdue : {e}")) };
 
+    // Message de maintien quand rien ne se passe, à l'intervalle réglé
+    // (libssh2 dit quand envoyer le suivant ; 0 : maintien désactivé).
+    let idle_wait = |next: u32| Duration::from_secs(if next == 0 { 60 } else { u64::from(next) });
+    let mut wait = idle_wait(params.keepalive);
     loop {
-        let cmd = match cmd_rx.recv_timeout(Duration::from_secs(20)) {
+        let cmd = match cmd_rx.recv_timeout(wait) {
             Ok(c) => c,
             Err(RecvTimeoutError::Timeout) => {
-                if let Err(e) = conn.session.keepalive_send() {
-                    send(SessionEvent::Disconnected(Some(format!("Connexion perdue : {}", ssh::describe(&e)))));
-                    return;
+                match conn.session.keepalive_send() {
+                    Ok(next) => wait = idle_wait(next),
+                    Err(e) => {
+                        send(SessionEvent::Disconnected(Some(format!("Connexion perdue : {}", ssh::describe(&e)))));
+                        return;
+                    }
                 }
                 continue;
             }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ssh2::{BlockDirections, ErrorCode, ExtendedData, Session};
 
@@ -247,15 +247,19 @@ fn run_ssh(params: &ConnectParams, auth: &AuthCache, cols: u16, rows: u16, ctx: 
     ctx.send(ShellEvent::Started);
     sess.set_blocking(false);
 
-    let result = ssh_loop(&sess, &mut ch, (cols, rows), ctx, &mut agent);
+    let result = ssh_loop(&sess, &mut ch, (cols, rows), ctx, &mut agent, params.keepalive);
     // Arrête le transfert d'agent avant de fermer le canal (Unix).
     #[cfg(unix)]
     drop(agent);
 
-    sess.set_blocking(true);
-    sess.set_timeout(1500);
-    let _ = ch.close();
-    let _ = sess.disconnect(None, "Fin de session", None);
+    // Connexion perdue : rien à fermer proprement (chaque essai attendrait
+    // le délai en vain).
+    if result.is_ok() {
+        sess.set_blocking(true);
+        sess.set_timeout(1500);
+        let _ = ch.close();
+        let _ = sess.disconnect(None, "Fin de session", None);
+    }
     result
 }
 
@@ -312,13 +316,56 @@ type Agent = crate::agent_fwd::AgentForward;
 #[cfg(not(unix))]
 type Agent = NoAgent;
 
+/// Messages de maintien du terminal sans réponse au-delà desquels la
+/// connexion est déclarée perdue (comme `ServerAliveCountMax` d'OpenSSH).
+const KEEPALIVE_MISSES: u32 = 3;
+
+/// Maintien de la connexion d'un terminal : un message quand rien ne passe
+/// depuis `every` (il garde ouverte une connexion inactive : box, pare-feu,
+/// `ClientAliveInterval` du serveur). Le serveur y répond toujours ; rien
+/// reçu après `KEEPALIVE_MISSES` messages : connexion perdue.
+struct Keepalive {
+    every: Duration,
+    next: Instant,
+    unanswered: u32,
+    heard: Instant,
+}
+
+impl Keepalive {
+    fn new(secs: u32) -> Option<Self> {
+        // Pas moins de 2 s : en dessous, libssh2 n'enverrait pas à chaque appel.
+        let every = Duration::from_secs(u64::from(secs.max(2)));
+        (secs > 0).then(|| Self { every, next: Instant::now() + every, unanswered: 0, heard: Instant::now() })
+    }
+
+    /// Le serveur a envoyé quelque chose.
+    fn heard(&mut self) {
+        self.unanswered = 0;
+        self.heard = Instant::now();
+        self.next = self.heard + self.every;
+    }
+}
+
+/// Des données du serveur attendent d'être lues (sans attendre).
+fn readable(sess: &Session) -> bool {
+    let mut fds = [sys::PollFd::new(sys::raw(sess), sys::IN)];
+    sys::poll(&mut fds, 0) > 0 && fds[0].revents() & sys::IN != 0
+}
+
 fn ssh_loop(
     sess: &Session,
     ch: &mut ssh2::Channel,
     size: (u16, u16),
     ctx: &Ctx,
     agent: &mut Option<Agent>,
+    keepalive_secs: u32,
 ) -> Result<Option<String>, String> {
+    // Cadence des messages réglée ici : libssh2 envoie à chaque appel (son
+    // intervalle minimal est de 2 s).
+    let mut keepalive = Keepalive::new(keepalive_secs);
+    if keepalive.is_some() {
+        sess.set_keepalive(true, 2);
+    }
     let mut out: Vec<u8> = Vec::new();
     // Longueur d'une écriture interrompue : à rappeler à l'identique.
     let mut inflight: Option<usize> = None;
@@ -333,6 +380,14 @@ fn ssh_loop(
             return Ok(None);
         }
         ctx.drain_wake();
+        // Réponse à un message de maintien : libssh2 la lit en même temps que
+        // le reste (écriture, lecture) sans la signaler, d'où ce coup d'œil.
+        if let Some(k) = keepalive.as_mut()
+            && k.unanswered > 0
+            && readable(sess)
+        {
+            k.heard();
+        }
         loop {
             match ctx.cmds.try_recv() {
                 Ok(ShellCmd::Write(d)) => out.extend_from_slice(&d),
@@ -388,6 +443,9 @@ fn ssh_loop(
                 Ok(n) => {
                     ctx.deliver(&mut held, buf[..n].to_vec());
                     progress = true;
+                    if let Some(k) = keepalive.as_mut() {
+                        k.heard();
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(channel_error(sess, "lecture", &e)),
@@ -398,9 +456,32 @@ fn ssh_loop(
             progress |= a.pump();
         }
 
+        let outbound_blocked = matches!(sess.block_directions(), BlockDirections::Outbound | BlockDirections::Both);
+        if !progress
+            && held.is_none()
+            && let Some(k) = keepalive.as_mut()
+            && Instant::now() >= k.next
+        {
+            if k.unanswered >= KEEPALIVE_MISSES {
+                return Err(format!("connexion perdue (le serveur ne répond plus depuis {} s)", k.heard.elapsed().as_secs()));
+            }
+            // Seulement si rien d'autre n'attend d'être envoyé : un paquet
+            // laissé à moitié envoyé bloquerait la session (libssh2).
+            if out.is_empty() && size_inflight.is_none() && !outbound_blocked {
+                match sess.keepalive_send() {
+                    Ok(_) => k.unanswered += 1,
+                    Err(e) if crate::tunnel::session_lost(&e) => {
+                        return Err(format!("connexion perdue ({})", ssh::describe(&e)));
+                    }
+                    Err(_) => {}
+                }
+            }
+            k.next = Instant::now() + k.every;
+        }
+
         if !progress {
             let mut ev = if held.is_none() { sys::IN } else { 0 };
-            if matches!(sess.block_directions(), BlockDirections::Outbound | BlockDirections::Both) {
+            if outbound_blocked {
                 ev |= sys::OUT;
             }
             let timeout = if held.is_some() { 10 } else { 1000 };
@@ -409,6 +490,11 @@ fn ssh_loop(
                 fds.extend(a.poll_fds());
             }
             sys::poll(&mut fds, timeout);
+            if fds[0].revents() & sys::IN != 0
+                && let Some(k) = keepalive.as_mut()
+            {
+                k.heard();
+            }
         }
     }
 }

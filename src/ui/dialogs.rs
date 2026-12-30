@@ -438,6 +438,18 @@ fn prefs_form(ui: &mut Ui, form: &mut PrefsForm) -> DialogResult {
             ui.label("Délai de connexion");
             ui.add(egui::DragValue::new(&mut s.connect_timeout_secs).range(1..=600).suffix(" s"));
             ui.end_row();
+            ui.label("Maintien de la connexion");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut s.keepalive_secs).range(0..=crate::config::KEEPALIVE_MAX).suffix(" s"));
+                ui.weak(if s.keepalive_secs == 0 { "jamais" } else { "sans trafic, un message au serveur" });
+            })
+            .response
+            .on_hover_text(
+                "Garde ouvertes les connexions inactives (box, pare-feu, serveur qui coupe au bout d'un \
+                 moment), et signale une connexion perdue quand le serveur ne répond plus. 0 : désactivé. \
+                 Pour les nouvelles connexions.",
+            );
+            ui.end_row();
             ui.label("~/.ssh/config");
             ui.checkbox(&mut s.follow_ssh_config, "Ajouter à la liste les serveurs qui y apparaissent")
                 .on_hover_text("Un serveur supprimé dans Oxyterm ne revient pas ; 📥 Importer les reprend tous");

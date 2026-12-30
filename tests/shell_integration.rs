@@ -127,6 +127,52 @@ fn ssh_shell() {
     assert!(err.as_ref().is_some_and(|e| e.contains("connexion perdue")), "{err:?} / {out:?}");
 }
 
+/// Messages de maintien : un terminal inactif reste ouvert ; un serveur qui
+/// ne répond plus est signalé (connexion perdue) au bout de quelques messages.
+#[test]
+fn ssh_shell_keepalive() {
+    if !common::sshd_available() {
+        return;
+    }
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oxyterm-keepalive");
+    let _ = std::fs::remove_dir_all(&base);
+    let server = start_sshd_with(
+        &base.join("sshd"),
+        "ForceCommand env HISTFILE=/dev/null ENV= PS1='$ ' /bin/sh -i\n\
+         PermitUserRC no\nPrintMotd no\nPrintLastLog no\n",
+    );
+    let known_hosts = base.join("known_hosts");
+    ssh::connect_session(&params(&server, "client_key", &known_hosts), &AuthCache::default(), &AutoPrompter::default())
+        .expect("clé d'hôte acceptée");
+    let mut p = params(&server, "client_key", &known_hosts);
+    p.keepalive = 2;
+
+    // Inactif pendant cinq intervalles : les réponses du serveur sont vues,
+    // la session reste ouverte.
+    let h = shell::spawn_ssh(p, Arc::new(AuthCache::default()), 80, 24, Arc::new(|| {}));
+    wait_started(&h);
+    read_until(&h, "$ ");
+    let idle = Instant::now();
+    while idle.elapsed() < Duration::from_secs(10) {
+        match h.events.recv_timeout(Duration::from_millis(200)) {
+            Ok(ShellEvent::Closed(e)) => panic!("session fermée pendant l'inactivité : {e:?}"),
+            Ok(ShellEvent::Data(_)) => h.resume(),
+            _ => {}
+        }
+    }
+    h.write(b"echo $((6*7))\r");
+    read_until(&h, "42");
+
+    // Serveur figé : plus de réponse, connexion déclarée perdue.
+    server.freeze_sessions();
+    let frozen = Instant::now();
+    let (err, out) = wait_closed(&h);
+    assert!(err.as_ref().is_some_and(|e| e.contains("ne répond plus")), "{err:?} / {out:?}");
+    assert!(frozen.elapsed() < Duration::from_secs(12), "détectée en {:?}", frozen.elapsed());
+    eprintln!("serveur figé détecté en {:?} : {err:?}", frozen.elapsed());
+    server.kill_all();
+}
+
 #[test]
 fn local_shell() {
     let sh = LocalShell {

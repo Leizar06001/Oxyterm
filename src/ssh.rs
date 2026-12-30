@@ -28,6 +28,10 @@ pub struct ConnectParams {
     pub connect_timeout: Duration,
     /// Délai maximal d'un appel libssh2 une fois connecté (0 = illimité).
     pub op_timeout: Duration,
+    /// Message de maintien (keepalive) toutes les N secondes sans trafic,
+    /// pour que box et pare-feu ne coupent pas une connexion inactive
+    /// (0 : aucun). Envoyé par la boucle de chaque connexion (`keepalive_send`).
+    pub keepalive: u32,
 }
 
 /// Secrets et décisions conservés en mémoire pour la durée d'un onglet, afin
@@ -177,7 +181,7 @@ pub fn connect_session(params: &ConnectParams, cache: &AuthCache, prompter: &dyn
     prompter.status(&format!("Authentification de {user}…"));
     authenticate(&sess, &user, prof, cache, prompter)?;
 
-    sess.set_keepalive(true, 30);
+    sess.set_keepalive(true, params.keepalive);
     sess.set_timeout(params.op_timeout.as_millis().min(u32::MAX as u128) as u32);
     Ok(sess)
 }

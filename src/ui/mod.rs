@@ -2073,6 +2073,7 @@ impl OxyApp {
                 c.editor = new.editor.clone();
                 c.logs_dir = new.logs_dir.clone();
                 c.connect_timeout_secs = new.connect_timeout_secs;
+                c.keepalive_secs = new.keepalive_secs;
                 c.restore_tabs = new.restore_tabs;
                 c.check_updates = new.check_updates;
                 c.follow_ssh_config = new.follow_ssh_config;

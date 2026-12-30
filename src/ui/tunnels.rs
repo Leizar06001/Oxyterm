@@ -78,6 +78,7 @@ impl Tunnels {
             known_hosts: settings.known_hosts_path(),
             connect_timeout: Duration::from_secs(settings.connect_timeout_secs),
             op_timeout: Duration::from_secs(60),
+            keepalive: settings.keepalive(),
         };
         self.manager.start(spec, params);
         Ok(())

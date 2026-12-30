@@ -316,6 +316,7 @@ pub fn connect_params(profile: crate::config::ServerProfile, settings: &crate::c
         known_hosts: settings.known_hosts_path(),
         connect_timeout: Duration::from_secs(settings.connect_timeout_secs.max(1)),
         op_timeout: Duration::from_secs(60),
+        keepalive: settings.keepalive(),
     }
 }
 

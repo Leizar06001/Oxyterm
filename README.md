@@ -136,6 +136,12 @@ d'un serveur à l'autre), édition à distance, tunnels SSH et terminal série.
     alternatif (`vim`, `htop`, `less`), collage encadré, titre de fenêtre, historique de 10 000
     lignes, molette transmise aux programmes plein écran ;
   - la taille du terminal suit celle de la fenêtre ;
+  - **maintien de la connexion** : sans trafic, un message part vers le serveur toutes les 30 s
+    (préférences, section Connexion ; 0 pour ne jamais en envoyer), pour que box et pare-feu ne
+    coupent pas un terminal inactif. Le serveur y répond toujours : sans réponse à trois messages
+    de suite, le terminal affiche « connexion perdue » au lieu de rester figé (comme
+    `ServerAliveInterval` et `ServerAliveCountMax` d'OpenSSH). L'explorateur de fichiers, les
+    tunnels et les rebonds envoient les mêmes messages ;
   - **souris** pour les programmes qui la demandent (`htop`, `mc`, `vim` avec `mouse=a`, `tmux`) :
     clics, glisser, molette, aux formats SGR, UTF-8 ou historique ; Maj+clic garde la sélection et
     le menu du terminal ;
@@ -405,6 +411,8 @@ puis remettez-le à sa place.
 show_hidden = false
 conflict_policy = "ask"        # ask | overwrite | skip | overwrite_if_different
 connect_timeout_secs = 15
+keepalive_secs = 30            # message de maintien sans trafic (0 : jamais)
+follow_ssh_config = true       # serveurs ajoutés à ~/.ssh/config repris dans la liste
 editor = "code -n"             # vide : application par défaut (xdg-open)
 terminal_position = "right"    # right | bottom : terminal à côté des fichiers
 check_updates = true           # recherche d'une nouvelle version sur GitHub au lancement

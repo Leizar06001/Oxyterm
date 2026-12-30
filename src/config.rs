@@ -271,6 +271,9 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_hosts: Option<PathBuf>,
     pub connect_timeout_secs: u64,
+    /// Message de maintien envoyé au serveur toutes les N secondes sans
+    /// trafic (0 : jamais).
+    pub keepalive_secs: u64,
     /// Commande de l'éditeur pour les fichiers distants (vide : xdg-open).
     pub editor: String,
     /// Derniers réglages de port série utilisés.
@@ -423,6 +426,9 @@ pub enum TermPosition {
     Bottom,
 }
 
+/// Intervalle maximal des messages de maintien (secondes).
+pub const KEEPALIVE_MAX: u64 = 600;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -430,6 +436,7 @@ impl Default for Settings {
             conflict_policy: ConflictPolicy::Ask,
             known_hosts: None,
             connect_timeout_secs: 15,
+            keepalive_secs: 30,
             editor: String::new(),
             serial: crate::serial::SerialSettings::default(),
             terminal_position: TermPosition::default(),
@@ -458,6 +465,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Intervalle des messages de maintien, en secondes (0 : aucun).
+    pub fn keepalive(&self) -> u32 {
+        self.keepalive_secs.min(KEEPALIVE_MAX) as u32
+    }
+
     /// Disposition des nouveaux onglets : celle enregistrée si elle est
     /// valable, sinon celle d'origine.
     pub fn layout(&self) -> crate::ui::layout::Node {

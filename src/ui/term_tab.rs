@@ -45,6 +45,7 @@ pub struct TermTab {
     pub target: TermTarget,
     known_hosts: PathBuf,
     connect_timeout: Duration,
+    keepalive: u32,
     /// Gardé d'une session à l'autre : « Relancer » ne redemande pas le mot de passe.
     auth: Arc<AuthCache>,
     handle: Option<ShellHandle>,
@@ -115,7 +116,8 @@ fn sh_quote(s: &str) -> String {
 impl TermTab {
     pub fn new(id: u64, target: TermTarget, settings: &Settings, notify: Notify) -> Self {
         let timeout = Duration::from_secs(settings.connect_timeout_secs.max(1));
-        Self::with_auth(id, target, settings.known_hosts_path(), timeout, Arc::new(AuthCache::default()), notify)
+        let keepalive = settings.keepalive();
+        Self::with_auth(id, target, settings.known_hosts_path(), timeout, keepalive, Arc::new(AuthCache::default()), notify)
     }
 
     /// Avec les identifiants d'un volet : mot de passe et clé d'hôte déjà
@@ -125,6 +127,7 @@ impl TermTab {
         target: TermTarget,
         known_hosts: PathBuf,
         connect_timeout: Duration,
+        keepalive: u32,
         auth: Arc<AuthCache>,
         notify: Notify,
     ) -> Self {
@@ -133,6 +136,7 @@ impl TermTab {
             target,
             known_hosts,
             connect_timeout,
+            keepalive,
             auth,
             handle: None,
             state: TermState::Ended(None),
@@ -181,6 +185,7 @@ impl TermTab {
             self.target.clone(),
             self.known_hosts.clone(),
             self.connect_timeout,
+            self.keepalive,
             self.auth.clone(),
             self.notify.clone(),
         )
@@ -204,6 +209,7 @@ impl TermTab {
                     known_hosts: self.known_hosts.clone(),
                     connect_timeout: self.connect_timeout,
                     op_timeout: Duration::from_secs(30),
+                    keepalive: self.keepalive,
                 };
                 shell::spawn_ssh(params, self.auth.clone(), cols, rows, self.notify.clone())
             }
@@ -241,6 +247,7 @@ impl TermTab {
             known_hosts: self.known_hosts.clone(),
             connect_timeout: self.connect_timeout,
             op_timeout: Duration::from_secs(30),
+            keepalive: self.keepalive,
         };
         self.monitor = Some(crate::monitor::Monitor::spawn(params, self.auth.clone(), self.notify.clone()));
     }

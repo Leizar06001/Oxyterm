@@ -48,6 +48,23 @@ impl Sshd {
     }
 }
 
+impl Sshd {
+    /// Fige (SIGSTOP) les processus des connexions en cours : le système
+    /// garde les connexions TCP, mais le serveur ne répond plus à rien.
+    pub fn freeze_sessions(&self) {
+        let mut pids = children_of(self.child.id() as i32);
+        let mut i = 0;
+        while i < pids.len() {
+            pids.extend(children_of(pids[i]));
+            i += 1;
+        }
+        assert!(!pids.is_empty(), "aucune connexion à figer");
+        for pid in pids {
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+        }
+    }
+}
+
 fn children_of(parent: i32) -> Vec<i32> {
     let Ok(dir) = fs::read_dir("/proc") else { return Vec::new() };
     dir.flatten()
@@ -167,5 +184,6 @@ pub fn params(server: &Sshd, key: &str, known_hosts: &Path) -> ConnectParams {
         known_hosts: known_hosts.to_path_buf(),
         connect_timeout: Duration::from_secs(10),
         op_timeout: Duration::from_secs(30),
+        keepalive: 30,
     }
 }

@@ -497,6 +497,12 @@ impl Worker {
     }
 }
 
+/// Délai avant le prochain message de maintien, d'après libssh2 (0 :
+/// maintien désactivé, rien à envoyer).
+fn keepalive_wait(secs: u32) -> Duration {
+    Duration::from_secs(if secs == 0 { 60 } else { u64::from(secs) })
+}
+
 /// Attend que la socket SSH soit prête dans le sens bloqué par libssh2.
 fn wait_session(sess: &Session, timeout_ms: i32) {
     let mut events = sys::IN;
@@ -583,6 +589,13 @@ impl Conn {
             || (self.tcp_eof && self.eof_sent && self.chan_eof && self.tcp_shut)
     }
 
+    /// Rien en cours d'envoi vers le serveur : un message de maintien peut
+    /// partir (un paquet laissé à moitié envoyé par libssh2 ne peut être
+    /// terminé que par l'opération qui l'a commencé).
+    fn quiet(&self) -> bool {
+        self.blocked_op.is_none() && self.inflight.is_none() && self.to_chan.is_empty()
+    }
+
     /// Terminée et sans opération libssh2 en suspens (ou abandonnée après 10 s).
     fn finished(&mut self) -> bool {
         if !self.done() {
@@ -622,6 +635,8 @@ struct Engine<'a> {
     closing: Vec<(Channel, Instant)>,
     /// Canal de veille (voir `run_inner`).
     keeper: Option<Channel>,
+    /// Prochain message de maintien (voir `ConnectParams::keepalive`).
+    next_keepalive: Instant,
     next_id: u64,
     total: u64,
     sent: u64,
@@ -638,6 +653,7 @@ impl<'a> Engine<'a> {
             pending: Vec::new(),
             closing: Vec::new(),
             keeper,
+            next_keepalive: Instant::now(),
             next_id: 1,
             total: 0,
             sent: 0,
@@ -729,6 +745,16 @@ impl<'a> Engine<'a> {
 
             let after = self.conns.len() + self.pending.len();
             self.publish(after != before);
+
+            // Message de maintien quand rien ne circule : le tunnel reste
+            // ouvert même sans client (box, pare-feu, ClientAliveInterval).
+            if !progress && Instant::now() >= self.next_keepalive && self.quiet(sess) {
+                match sess.keepalive_send() {
+                    Ok(secs) => self.next_keepalive = Instant::now() + keepalive_wait(secs),
+                    Err(e) if session_lost(&e) => return Err(format!("connexion SSH perdue ({})", ssh::describe(&e))),
+                    Err(_) => self.next_keepalive = Instant::now() + Duration::from_secs(15),
+                }
+            }
 
             if !progress && self.wait(sess, listener, remote_listener.is_some()) {
                 return Err("connexion SSH perdue (socket fermée)".into());
@@ -899,6 +925,14 @@ impl<'a> Engine<'a> {
 
     /// Attend un événement sur une socket (au plus 250 ms). Renvoie `true` si
     /// la connexion SSH est coupée.
+    /// Rien en cours d'envoi vers le serveur (voir `Conn::quiet`).
+    fn quiet(&self, sess: &Session) -> bool {
+        !outbound_blocked(sess)
+            && self.open_queue.is_empty()
+            && self.closing.is_empty()
+            && self.conns.iter().all(Conn::quiet)
+    }
+
     fn wait(&self, sess: &Session, listener: Option<&TcpListener>, remote: bool) -> bool {
         let mut timeout = if self.pending.is_empty() { 250 } else { 10 };
         if self.ssh_input_buffered(sess) {
@@ -1127,9 +1161,8 @@ pub(crate) fn relay(sess: Session, chan: Channel, local: TcpStream) {
             break;
         }
         // Le rebond reste ouvert même sans trafic (ClientAliveInterval).
-        if Instant::now() >= next_keepalive {
-            let secs = sess.keepalive_send().unwrap_or(15).clamp(5, 60);
-            next_keepalive = Instant::now() + Duration::from_secs(secs as u64);
+        if !progress && Instant::now() >= next_keepalive && !outbound_blocked(&sess) && c.quiet() {
+            next_keepalive = Instant::now() + keepalive_wait(sess.keepalive_send().unwrap_or(15));
         }
         if !progress {
             let mut sess_ev = sys::IN;
